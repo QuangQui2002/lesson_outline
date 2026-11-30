@@ -410,7 +410,9 @@ function matchStoredAnswerOption(answer = {}, questions = []) {
   const correctText = (heading ? cleanFeedback.slice(heading.index + heading[0].length) : cleanFeedback)
     .split(/(?:^|\s)(?:Vì|Vi|Giải\s+thích|Giai\s+thich|Tham\s+khảo|Tham\s+khao)\s*:/i)[0].trim();
   const normalizedCorrect = normalizeStoredOption(correctText);
-  const unsupported = options.some(option => option.question)
+  // Câu nhiều phần (câu con, ghép mệnh đề, kéo thả vào ô trống) không chọn được bằng một radio
+  const unsupported = options.some(option => option.question || option.type === 'stem' || option.type === 'choice')
+    || ['ddwtos', 'gapselect', 'match'].includes(String(question?.type || ''))
     || /<(?:img|audio)\b/i.test(feedback)
     || /^[A-Z][.)]?$/i.test(normalizedCorrect);
   const matches = unsupported || !normalizedCorrect ? [] : options.map((option, index) => ({
@@ -546,7 +548,7 @@ function renderAiAnswerPanel(answers = [], meta = {}) {
         <div class="lms-ai-answer-item">
           <strong>C\u00e2u ${escapeHtml(answer.slot)}: ${escapeHtml(answer.answerLabel || '')} <em>AI</em></strong>
           ${questionHtml ? `<div class="lms-ai-question-text">${questionHtml}</div>` : ''}
-          <p>${escapeHtml(answer.answerText || 'Kh\u00f4ng c\u00f3 n\u1ed9i dung \u0111\u00e1p \u00e1n.')}</p>
+          <p>${escapeHtml(answer.answerText || 'Kh\u00f4ng c\u00f3 n\u1ed9i dung \u0111\u00e1p \u00e1n.').replace(/\n/g, '<br>')}</p>
           ${answer.explanation ? `<small>${escapeHtml(answer.explanation)}</small>` : ''}
         </div>`;
       }

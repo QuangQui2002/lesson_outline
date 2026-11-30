@@ -382,9 +382,10 @@ function removeAnswerOptionLinesFromQuestionHtml(content = '') {
   return parts.join('<br>').trim();
 }
 
+// Câu con: dạng { question, answer } hoặc dạng ghép mệnh đề của LMS ({ type: 'stem', answer })
 function getCompositeQuestionParts(answers = []) {
   return answers
-    .map(answer => String(answer?.question || '').trim())
+    .map(answer => String(answer?.question || (answer?.type === 'stem' ? answer.answer || answer.text : '') || '').trim())
     .filter(Boolean);
 }
 
@@ -399,6 +400,10 @@ function buildCompositeQuestionAnswer(sourceQuestion, answers) {
 
   const rightAnswer = String(sourceQuestion.rightanswer || sourceQuestion.rightAnswer || '').trim();
   if (rightAnswer) return rightAnswer;
+
+  // Dạng ghép mệnh đề (stem/choice) không cho biết mệnh đề nào ghép với lựa chọn nào:
+  // không đoán, để trống thì câu sẽ được báo thiếu đáp án khi import
+  if (answers.some(answer => answer?.type === 'stem' || answer?.type === 'choice')) return '';
 
   const answerItems = answers
     .map((answer, index) => {

@@ -5,6 +5,8 @@ import { exceedsQuestionTextLimit, httpError, MAX_QUESTION_TEXT_CHARS } from '..
 const MAX_SOLVE_QUESTIONS = Math.max(1, Number(process.env.MAX_SOLVE_QUESTIONS || 300));
 // Đề bài sau chuẩn hóa ngắn hơn ngưỡng này bị coi là chung chung, cần đối chiếu thêm lựa chọn
 const GENERIC_STEM_MAX_CHARS = 60;
+// Câu nhiều phần so cả đoạn văn/mệnh đề: cùng bài đọc nhưng khác mệnh đề vẫn giống tới ~80%, nên cần ngưỡng chặt
+const MULTI_PART_SIMILARITY_THRESHOLD = 0.9;
 const GEMINI_API_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
 // Alias của Google luôn trỏ tới bản Gemini Flash mới nhất
 const DEFAULT_GEMINI_MODEL = 'gemini-flash-latest';
@@ -197,43 +199,136 @@ function htmlToLines(value = '') {
     .filter(Boolean);
 }
 
+// Kiểu câu điền vào chỗ trống [[n]] của Moodle: kéo thả chữ (ddwtos) và chọn từ danh sách (gapselect)
+const GAP_QUESTION_TYPES = new Set(['ddwtos', 'gapselect']);
+
+// Toàn bộ nội dung chữ (giữ xuống dòng), không cắt ở dòng "1. ..." như extractQuestionStem
+function htmlToFullText(value = '') {
+  return htmlToLines(value).join('\n').trim();
+}
+
+function uniqueTexts(values = []) {
+  return [...new Set(values.map(value => value.trim()).filter(Boolean))];
+}
+
+/**
+ * Chuẩn hóa câu hỏi từ attempt LMS. kind:
+ * - single: trắc nghiệm chọn một đáp án (answertext là các lựa chọn)
+ * - composite: nhiều câu con dạng { question, answer } (định dạng review)
+ * - match: các mệnh đề (type "stem") ghép với một trong các lựa chọn (type "choice")
+ * - gaps: điền/kéo thả vào các ô [[n]] trong đề (ddwtos, gapselect)
+ */
 function normalizeQuestion(question = {}, index = 0) {
   const answers = Array.isArray(question.answertext) ? question.answertext : [];
   const questionHtml = String(question.questiontext || question.content || '').trim();
   const serializedQuestion = JSON.stringify(question);
   const imageKeys = extractImageKeys(questionHtml);
   const audioKeys = extractAudioKeys(questionHtml + ' ' + serializedQuestion);
+  const type = String(question.type || '');
+  const base = {
+    id: question.id || null,
+    slot: question.slot || index + 1,
+    type,
+    questionHtml,
+    imageKeys,
+    audioKeys
+  };
+
+  const isMatch = answers.some(answer => answer?.type === 'stem');
+  if (isMatch) {
+    const stemsHtml = answers.filter(answer => answer.type === 'stem').map(answer => String(answer.answer || answer.text || ''));
+    const parts = stemsHtml.map(htmlToFullText);
+    const choices = uniqueTexts(answers.filter(answer => answer.type === 'choice').map(answer => stripHtml(answer.answer || answer.text || '')));
+    return {
+      ...base,
+      // Ảnh/âm thanh của câu ghép thường nằm trong từng mệnh đề, không nằm trong đề chính
+      imageKeys: extractImageKeys([questionHtml, ...stemsHtml].join('\n')),
+      audioKeys: extractAudioKeys([questionHtml, ...stemsHtml].join('\n')),
+      kind: 'match',
+      questiontext: htmlToFullText(questionHtml),
+      parts,
+      choices,
+      answers: choices.map(text => ({ id: null, label: '', text, questionText: '' })),
+      isComposite: true
+    };
+  }
+
+  const gapLabels = Array.isArray(question.gaps) && question.gaps.length > 0
+    ? question.gaps.map(gap => ({ label: String(gap.label), group: gap.group ?? null }))
+    : [...questionHtml.matchAll(/\[\[(\d+)\]\]/g)].map(match => ({ label: match[1], group: null }));
+  if (GAP_QUESTION_TYPES.has(type) || (gapLabels.length > 0 && /\[\[\d+\]\]/.test(questionHtml))) {
+    const options = answers.map(answer => ({
+      id: answer.id || null,
+      label: '',
+      text: stripHtml(answer.answer || answer.text || ''),
+      group: answer.group ?? null,
+      questionText: ''
+    })).filter(option => option.text);
+    return {
+      ...base,
+      kind: 'gaps',
+      questiontext: htmlToFullText(questionHtml),
+      gaps: gapLabels,
+      // Mỗi lựa chọn chỉ dùng được một lần, trừ khi LMS đánh dấu infinite
+      reusableOptions: answers.some(answer => answer.infinite === true),
+      answers: options,
+      isComposite: true
+    };
+  }
+
   const normalizedAnswers = answers.map((answer, answerIndex) => ({
     id: answer.id || null,
     label: String.fromCharCode(65 + answerIndex),
     text: stripHtml(answer.answer || answer.text || ''),
     questionText: stripHtml(answer.question || '')
   })).filter(answer => answer.text || answer.questionText);
+  const isComposite = normalizedAnswers.some(answer => answer.questionText);
   return {
-    id: question.id || null,
-    slot: question.slot || index + 1,
-    type: question.type || '',
-    questionHtml,
+    ...base,
+    kind: isComposite ? 'composite' : 'single',
     questiontext: extractQuestionStem(questionHtml),
-    imageKeys,
-    audioKeys,
     answers: normalizedAnswers,
-    isComposite: normalizedAnswers.some(answer => answer.questionText)
+    isComposite
   };
 }
 
+function formatGapGroups(question) {
+  const groups = new Set([...question.gaps.map(gap => gap.group), ...question.answers.map(option => option.group)].filter(group => group !== null));
+  return groups.size > 1;
+}
+
+function buildQuestionPrompt(question) {
+  const header = `Cau ${question.slot} (id: ${question.id || 'N/A'})`;
+  if (question.kind === 'gaps') {
+    const showGroups = formatGapGroups(question);
+    const text = question.questiontext.replace(/\[\[(\d+)\]\]/g, '[O TRONG $1]');
+    const gaps = question.gaps.map(gap => `O trong ${gap.label}` + (showGroups && gap.group !== null ? ` (nhom ${gap.group})` : '')).join(', ');
+    const options = question.answers.map(option => `- ${option.text}` + (showGroups && option.group !== null ? ` (nhom ${option.group})` : '')).join('\n');
+    return `${header} - cau keo tha/dien vao o trong:\n${text}\n` +
+      `Can dien: ${gaps}.\n` +
+      (showGroups ? 'Moi o trong chi nhan lua chon cung nhom.\n' : '') +
+      (question.reusableOptions ? '' : 'Moi lua chon chi duoc dung toi da mot lan.\n') +
+      `Cac lua chon (chep dung nguyen van khi tra loi):\n${options}`;
+  }
+  if (question.kind === 'match') {
+    const parts = question.parts.map((part, partIndex) => (/^\d+\s*[.)]/.test(part) ? part : `${partIndex + 1}. ${part}`)).join('\n');
+    return `${header} - cau ghep: moi menh de chon dung mot lua chon:\n${question.questiontext}\n` +
+      `Cac menh de:\n${parts}\n` +
+      `Lua chon cho moi menh de (chep dung nguyen van): ${question.choices.join(' | ')}`;
+  }
+  if (question.kind === 'composite') {
+    const parts = question.answers
+      .filter(answer => answer.questionText)
+      .map(answer => answer.questionText)
+      .join('\n');
+    return `${header} - cau nhieu phan:\n${question.questiontext}\nCac cau con va lua chon:\n${parts}`;
+  }
+  const answers = question.answers.map(answer => `${answer.label}. ${answer.text}`).join('\n');
+  return `${header}: ${question.questiontext}\n${answers}`;
+}
+
 function buildPrompt(questions = []) {
-  const questionText = questions.map(question => {
-    if (question.isComposite) {
-      const parts = question.answers
-        .filter(answer => answer.questionText)
-        .map(answer => answer.questionText)
-        .join('\n');
-      return `Cau ${question.slot} (id: ${question.id || 'N/A'}) - cau nhieu phan:\n${question.questiontext}\nCac cau con va lua chon:\n${parts}`;
-    }
-    const answers = question.answers.map(answer => `${answer.label}. ${answer.text}`).join('\n');
-    return `Cau ${question.slot} (id: ${question.id || 'N/A'}): ${question.questiontext}\n${answers}`;
-  }).join('\n\n');
+  const questionText = questions.map(buildQuestionPrompt).join('\n\n');
 
   return `Ban la tro ly hoc tap. Hay tra loi cac cau hoi trac nghiem sau bang tieng Viet.\n` +
     `Chi tra ve JSON hop le, khong markdown, khong chu ngoai JSON.\n` +
@@ -241,7 +336,8 @@ function buildPrompt(questions = []) {
     `Cau truc bat buoc: {"answers":[{"slot":1,"questionId":123,"answerLabel":"A","answerText":"noi dung dap an","confidence":0.8,"explanation":"giai thich"}]}\n` +
     `Giu nguyen slot va questionId dung nhu de bai da gui, khong danh so lai tu 1.\n` +
     `Voi cau thong thuong: tra answerLabel va answerText cua mot dap an dung.\n` +
-    `Voi cau nhieu phan: answerText phai liet ke day du dap an tung cau con theo dang "1. ...\\n2. ..."; explanation giai thich ngan gon tung cau con.\n` +
+    `Voi cau nhieu phan, cau ghep va cau keo tha/dien o trong: de answerLabel rong; answerText liet ke day du dap an ` +
+    `cho tung cau con/menh de/o trong theo thu tu, dang "1. <lua chon chep nguyen van>\\n2. ..."; explanation giai thich ngan gon tung muc.\n` +
     `Khong can tra answerId. Neu khong chac, van chon dap an hop ly nhat.\n\n${questionText}`;
 }
 
@@ -258,8 +354,24 @@ function normalizeStoredQuestionForCompare(content = '') {
     .trim();
 }
 
+function isMultiPartQuestion(question = {}) {
+  return Boolean(question.kind) && question.kind !== 'single';
+}
+
 function getQuestionCompareText(question = {}) {
+  if (question.kind === 'match') return [question.questiontext, ...question.parts].join(' ');
+  if (question.kind === 'gaps') return question.questiontext;
+  if (question.kind === 'composite') {
+    return [extractQuestionStem(question.questionHtml || ''), ...question.answers.map(answer => answer.questionText)].join(' ');
+  }
   return extractQuestionStem(question.questionHtml || question.questiontext || '');
+}
+
+// Toàn bộ chữ của câu đã lưu (cả các câu con sau <hr>), bỏ ảnh/âm thanh: dùng để so câu nhiều phần
+function extractStoredFullText(content = '') {
+  return removeImageUrls(removeAudioUrls(htmlToLines(removeImageMarkup(removeAudioMarkup(content))).join(' ')))
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 function extractStoredQuestionText(content = '') {
@@ -312,7 +424,8 @@ function prepareStoredQuestions(storedQuestions = []) {
       storedQuestion,
       imageKeys: extractImageKeys(storedQuestion.content || ''),
       audioKeys: extractAudioKeys(storedQuestion.content || ''),
-      compareText: normalizeStoredQuestionForCompare(extractStoredQuestionText(storedQuestion.content || ''))
+      compareText: normalizeStoredQuestionForCompare(extractStoredQuestionText(storedQuestion.content || '')),
+      fullCompareText: normalizeStoredQuestionForCompare(extractStoredFullText(storedQuestion.content || ''))
     }));
     preparedStoredQuestionsCache.set(storedQuestions, prepared);
   }
@@ -320,17 +433,25 @@ function prepareStoredQuestions(storedQuestions = []) {
 }
 
 function findStoredAnswer(question = {}, preparedStoredQuestions = []) {
-  const questionCompareText = normalizeStoredQuestionForCompare(getQuestionCompareText(question));
+  // Câu nhiều phần (ghép, kéo thả, nhiều câu con): so toàn bộ nội dung, vì câu hướng dẫn
+  // ("Look at the text in each question...") thường giống hệt nhau giữa các câu khác nhau
+  const isMultiPart = isMultiPartQuestion(question);
+  const questionCompareText = normalizeStoredQuestionForCompare(
+    isMultiPart ? removeImageUrls(removeAudioUrls(getQuestionCompareText(question))) : getQuestionCompareText(question)
+  );
   if (!questionCompareText) return null;
-  const similarityThreshold = question.audioKeys.length > 0 ? 0.85 : STORED_QUESTION_SIMILARITY_THRESHOLD;
+  const similarityThreshold = question.audioKeys.length > 0
+    ? 0.85
+    : isMultiPart ? MULTI_PART_SIMILARITY_THRESHOLD : STORED_QUESTION_SIMILARITY_THRESHOLD;
   const needsOptionCheck = questionCompareText.length < GENERIC_STEM_MAX_CHARS
-    && !question.isComposite
+    && !isMultiPart
     && question.answers.length > 0;
   let bestMatch = null;
 
-  for (const { storedQuestion, imageKeys, audioKeys, compareText } of preparedStoredQuestions) {
+  for (const { storedQuestion, imageKeys, audioKeys, compareText: stemCompareText, fullCompareText } of preparedStoredQuestions) {
     if (!hasSameMediaKeyLists(question.imageKeys, imageKeys)) continue;
     if (!hasSameMediaKeyLists(question.audioKeys, audioKeys)) continue;
+    const compareText = isMultiPart ? fullCompareText : stemCompareText;
     // Bỏ qua sớm khi cận trên của độ giống không thể vượt ngưỡng hoặc kết quả tốt nhất hiện có
     const upperBound = similarityUpperBound(questionCompareText, compareText);
     if (upperBound < similarityThreshold) continue;
@@ -352,7 +473,8 @@ function findStoredAnswer(question = {}, preparedStoredQuestions = []) {
   if (!bestMatch) return null;
 
   const correctAnswerText = extractStoredCorrectAnswer(bestMatch.storedQuestion.answer || '');
-  const matchedOption = findMatchingOption(question, correctAnswerText);
+  // Câu nhiều phần không có "một lựa chọn đúng" để gắn nhãn A/B/C
+  const matchedOption = isMultiPart ? null : findMatchingOption(question, correctAnswerText);
   return {
     slot: question.slot,
     questionId: question.id,
@@ -636,7 +758,9 @@ function normalizeAiAnswers(rawAnswers = [], questions = []) {
     const questionById = answer.questionId !== undefined && answer.questionId !== null ? byId.get(String(answer.questionId)) : null;
     const questionBySlot = answerSlot ? bySlot.get(answerSlot) : null;
     const question = questionById || questionBySlot || questions[index] || {};
-    const matchedAnswer = question.answers?.find(option =>
+    // Câu nhiều phần: đáp án là danh sách theo từng mục trong answerText, không có nhãn/id lựa chọn duy nhất
+    const isMultiPart = isMultiPartQuestion(question);
+    const matchedAnswer = isMultiPart ? null : question.answers?.find(option =>
       String(option.id) === String(answer.answerId || '') ||
       String(option.label).toLowerCase() === String(answer.answerLabel || '').toLowerCase() ||
       option.text === answer.answerText
@@ -648,8 +772,8 @@ function normalizeAiAnswers(rawAnswers = [], questions = []) {
       questionText: question.questiontext || '',
       questionHtml: question.questionHtml || '',
       source: 'ai',
-      answerLabel: answer.answerLabel || matchedAnswer?.label || '',
-      answerId: answer.answerId || matchedAnswer?.id || null,
+      answerLabel: isMultiPart ? '' : answer.answerLabel || matchedAnswer?.label || '',
+      answerId: isMultiPart ? null : answer.answerId || matchedAnswer?.id || null,
       answerText: answer.answerText || matchedAnswer?.text || '',
       confidence: Number(answer.confidence) || null,
       explanation: String(answer.explanation || '').trim()
