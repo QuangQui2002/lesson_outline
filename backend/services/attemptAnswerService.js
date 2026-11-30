@@ -573,6 +573,10 @@ function readNonNegativeIntEnv(name, defaultValue) {
 // Số vòng thử lại (mỗi vòng thử lần lượt mọi model một lần) và số model dự phòng lấy thêm từ Google
 const GEMINI_RETRIES = readNonNegativeIntEnv('GEMINI_RETRIES', 2);
 const GEMINI_MAX_FALLBACK_MODELS = readNonNegativeIntEnv('GEMINI_MAX_FALLBACK_MODELS', 3);
+// Mỗi lần gọi AI tối đa "6 điểm" câu hỏi (câu thường 1, câu nhiều phần 3), chạy song song tối đa 3 lần gọi.
+// Không để quá nhiều lần gọi cùng lúc vì gói miễn phí của Gemini giới hạn số request mỗi phút.
+const GEMINI_BATCH_WEIGHT = Math.max(1, readNonNegativeIntEnv('GEMINI_BATCH_WEIGHT', 6));
+const GEMINI_CONCURRENCY = Math.max(1, readNonNegativeIntEnv('GEMINI_CONCURRENCY', 3));
 // Extension chờ tối đa 180s, nên toàn bộ lượt hỏi AI phải xong trước đó
 const GEMINI_TOTAL_TIMEOUT_MS = Math.max(10000, Number(process.env.GEMINI_TOTAL_TIMEOUT_MS || 150000));
 const MODEL_LIST_CACHE_MS = 60 * 60 * 1000;
@@ -781,40 +785,67 @@ function normalizeAiAnswers(rawAnswers = [], questions = []) {
   });
 }
 
+// Model 3.x mặc định "suy nghĩ" rất lâu trước khi trả lời; trắc nghiệm không cần mức đó.
+// GEMINI_THINKING_LEVEL=off để không gửi cấu hình này.
+const GEMINI_THINKING_LEVEL = String(process.env.GEMINI_THINKING_LEVEL || 'low').trim().toLowerCase();
+// Model từ chối thinkingConfig (400) thì các lần sau gửi không kèm
+const modelsWithoutThinkingConfig = new Set();
+
+function getThinkingConfig(model = '') {
+  if (!GEMINI_THINKING_LEVEL || GEMINI_THINKING_LEVEL === 'off') return null;
+  if (modelsWithoutThinkingConfig.has(model)) return null;
+  if (/^gemini-1\.|^gemini-2\.0/.test(model)) return null;
+  // Gemini 2.5 dùng thinkingBudget (0 = tắt suy nghĩ), từ Gemini 3 dùng thinkingLevel
+  if (/^gemini-2\.5-flash/.test(model)) return { thinkingBudget: 0 };
+  return { thinkingLevel: GEMINI_THINKING_LEVEL };
+}
+
 async function callGemini(provider, prompt, maxTimeoutMs = Infinity) {
-  const controller = new AbortController();
+  const startedAt = Date.now();
   const timeoutMs = Math.max(1000, Math.min(getGeminiTimeoutMs(), maxTimeoutMs));
-  const timeoutId = setTimeout(() => controller.abort('Gemini quá thời gian phản hồi'), timeoutMs);
-  let response;
-  try {
-    // API key gửi qua header thay vì query string để không lọt vào log của proxy
-    response = await fetch(`${GEMINI_API_BASE_URL}/models/${encodeURIComponent(provider.model)}:generateContent`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': provider.apiKey },
-      body: JSON.stringify({
-        contents: [{ parts: [{ text: prompt }] }],
-        generationConfig: {
-          temperature: 0.2,
-          responseMimeType: 'application/json',
-          maxOutputTokens: getGeminiMaxOutputTokens()
-        }
-      }),
-      signal: controller.signal
-    });
-  } catch (error) {
-    throw Object.assign(
-      new Error('không phản hồi sau ' + timeoutMs + 'ms: ' + (error.message || 'timeout')),
-      { transient: true }
-    );
-  } finally {
-    clearTimeout(timeoutId);
+
+  for (;;) {
+    const thinkingConfig = getThinkingConfig(provider.model);
+    const remainingMs = timeoutMs - (Date.now() - startedAt);
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort('Gemini quá thời gian phản hồi'), Math.max(1000, remainingMs));
+    let response;
+    try {
+      // API key gửi qua header thay vì query string để không lọt vào log của proxy
+      response = await fetch(`${GEMINI_API_BASE_URL}/models/${encodeURIComponent(provider.model)}:generateContent`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': provider.apiKey },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+          generationConfig: {
+            temperature: 0.2,
+            responseMimeType: 'application/json',
+            maxOutputTokens: getGeminiMaxOutputTokens(),
+            ...(thinkingConfig ? { thinkingConfig } : {})
+          }
+        }),
+        signal: controller.signal
+      });
+    } catch (error) {
+      throw Object.assign(
+        new Error('không phản hồi sau ' + timeoutMs + 'ms: ' + (error.message || 'timeout')),
+        { transient: true }
+      );
+    } finally {
+      clearTimeout(timeoutId);
+    }
+    const data = await response.json().catch(() => null);
+    if (!response.ok) {
+      const detail = data?.error?.message || JSON.stringify(data);
+      if (response.status === 400 && thinkingConfig && /thinking/i.test(detail)) {
+        console.warn(`[gemini] ${provider.model} không nhận thinkingConfig, gửi lại không kèm.`);
+        modelsWithoutThinkingConfig.add(provider.model);
+        continue;
+      }
+      throw Object.assign(new Error(`API lỗi ${response.status}: ${detail}`), { status: response.status });
+    }
+    return data?.candidates?.[0]?.content?.parts?.map(part => part.text || '').join('\n') || '';
   }
-  const data = await response.json().catch(() => null);
-  if (!response.ok) {
-    const detail = data?.error?.message || JSON.stringify(data);
-    throw Object.assign(new Error(`API lỗi ${response.status}: ${detail}`), { status: response.status });
-  }
-  return data?.candidates?.[0]?.content?.parts?.map(part => part.text || '').join('\n') || '';
 }
 
 async function callAiProvider(provider, prompt, maxTimeoutMs) {
@@ -866,18 +897,68 @@ export async function solveAttemptQuestions(payload = {}) {
       throw httpError(503, 'Backend chưa cấu hình GEMINI_API_KEY. Hãy thêm Gemini API key vào biến môi trường.');
     }
 
-    const { parsed, provider, errors } = await askGemini(buildPrompt(aiQuestions));
-    if (!parsed) {
-      if (hasOtherAnswers) {
-        return buildResult({ aiError: `AI lỗi với ${aiQuestions.length} câu chưa có trong hệ thống. ${errors.join(' | ')}` });
-      }
+    // Gọi song song theo từng nhóm nhỏ: prompt ngắn thì Gemini trả lời nhanh hơn nhiều,
+    // và một nhóm chậm/lỗi không làm mất đáp án của các nhóm khác
+    const batchResults = await runWithConcurrency(
+      splitIntoAiBatches(aiQuestions),
+      GEMINI_CONCURRENCY,
+      async batch => ({ batch, ...(await askGemini(buildPrompt(batch))) })
+    );
+    const failedBatches = batchResults.filter(result => !result.parsed);
+    const failedCount = failedBatches.reduce((total, result) => total + result.batch.length, 0);
+    const errors = [...new Set(failedBatches.flatMap(result => result.errors))];
+    for (const result of batchResults) {
+      if (!result.parsed) continue;
+      usedProvider = usedProvider || result.provider;
+      aiAnswers.push(...normalizeAiAnswers(Array.isArray(result.parsed.answers) ? result.parsed.answers : [], result.batch));
+    }
+
+    if (failedCount === aiQuestions.length && !hasOtherAnswers) {
       throw httpError(502, `Tất cả model AI đều lỗi. ${errors.join(' | ')}`);
     }
-    usedProvider = provider;
-    aiAnswers = normalizeAiAnswers(Array.isArray(parsed.answers) ? parsed.answers : [], aiQuestions);
+    if (failedCount > 0) {
+      return buildResult({ aiError: `AI lỗi với ${failedCount}/${aiQuestions.length} câu chưa có trong hệ thống. ${errors.join(' | ')}` });
+    }
   }
 
   return buildResult();
+}
+
+// Câu nhiều phần (đoạn văn + nhiều mệnh đề/ô trống) tốn công trả lời hơn câu chọn một đáp án
+function getQuestionAiWeight(question) {
+  return isMultiPartQuestion(question) ? 3 : 1;
+}
+
+function splitIntoAiBatches(questions = []) {
+  const batches = [];
+  let current = [];
+  let currentWeight = 0;
+  for (const question of questions) {
+    const weight = getQuestionAiWeight(question);
+    if (current.length > 0 && currentWeight + weight > GEMINI_BATCH_WEIGHT) {
+      batches.push(current);
+      current = [];
+      currentWeight = 0;
+    }
+    current.push(question);
+    currentWeight += weight;
+  }
+  if (current.length > 0) batches.push(current);
+  return batches;
+}
+
+async function runWithConcurrency(items = [], concurrency = 1, task) {
+  const results = new Array(items.length);
+  let nextIndex = 0;
+  const worker = async () => {
+    while (nextIndex < items.length) {
+      const index = nextIndex;
+      nextIndex += 1;
+      results[index] = await task(items[index]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(Math.max(1, concurrency), items.length) }, worker));
+  return results;
 }
 
 

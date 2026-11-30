@@ -42,6 +42,11 @@ services:
         sync: false
       - key: GEMINI_MODELS
         value: gemini-flash-latest
+      # Một lần gọi Gemini tối đa 45s, để model chậm còn chừa thời gian cho model dự phòng (tổng tối đa 150s)
+      - key: GEMINI_TIMEOUT_MS
+        value: "45000"
+      - key: GEMINI_THINKING_LEVEL
+        value: low
 
       # Telegram: báo lỗi API + báo cáo/backup hằng ngày (để trống nếu không dùng)
       - key: TELEGRAM_BOT_TOKEN
