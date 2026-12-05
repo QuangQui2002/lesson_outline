@@ -578,7 +578,7 @@ const GEMINI_MAX_FALLBACK_MODELS = readNonNegativeIntEnv('GEMINI_MAX_FALLBACK_MO
 const GEMINI_BATCH_WEIGHT = Math.max(1, readNonNegativeIntEnv('GEMINI_BATCH_WEIGHT', 6));
 const GEMINI_CONCURRENCY = Math.max(1, readNonNegativeIntEnv('GEMINI_CONCURRENCY', 3));
 // Extension chờ tối đa 180s, nên toàn bộ lượt hỏi AI phải xong trước đó
-const GEMINI_TOTAL_TIMEOUT_MS = Math.max(10000, Number(process.env.GEMINI_TOTAL_TIMEOUT_MS || 150000));
+const GEMINI_TOTAL_TIMEOUT_MS = Math.max(10000, Number(process.env.AI_TOTAL_TIMEOUT_MS || process.env.GEMINI_TOTAL_TIMEOUT_MS || 150000));
 const MODEL_LIST_CACHE_MS = 60 * 60 * 1000;
 let modelListCache = null;
 
@@ -646,14 +646,52 @@ function isTransientGeminiError(error) {
   return error.transient === true || TRANSIENT_GEMINI_STATUSES.has(error.status);
 }
 
+// Model hết quota lâu (vd. gói miễn phí Gemini: 20 request/ngày) thì tạm bỏ qua tới lúc quota reset,
+// không thử lại: thử lại chỉ đốt thêm quota và thời gian. Lưu theo "nhà cung cấp:model".
+const modelCooldowns = new Map();
+const MIN_QUOTA_COOLDOWN_MS = 15000;
+
+function isModelCoolingDown(name, model) {
+  const key = `${name}:${model}`;
+  const until = modelCooldowns.get(key);
+  if (!until) return false;
+  if (until <= Date.now()) {
+    modelCooldowns.delete(key);
+    return false;
+  }
+  return true;
+}
+
+// "Please retry in 3h53m52.44s" (Gemini) / "Please try again in 6m0s" (OpenAI)
+function parseRetryDelayMs(text = '') {
+  const match = String(text).match(/(?:retry|try again) in\s+((?:\d+(?:\.\d+)?[hms]\s*)+)/i);
+  if (!match) return null;
+  let totalMs = 0;
+  for (const [, value, unit] of match[1].matchAll(/(\d+(?:\.\d+)?)([hms])/gi)) {
+    totalMs += Number(value) * { h: 3600000, m: 60000, s: 1000 }[unit.toLowerCase()];
+  }
+  return totalMs > 0 ? Math.round(totalMs) : null;
+}
+
+function formatDuration(ms) {
+  const minutes = Math.ceil(ms / 60000);
+  return minutes >= 60 ? `${Math.floor(minutes / 60)}h${String(minutes % 60).padStart(2, '0')}` : `${minutes} phút`;
+}
+
+// Trả về thời gian cần tạm khóa model nếu lỗi là "hết quota" lâu; null nếu không phải
+function getQuotaCooldownMs(error) {
+  if (error.status !== 429 || !/quota|exceeded/i.test(error.message || '')) return null;
+  const retryDelayMs = parseRetryDelayMs(error.message);
+  if (retryDelayMs !== null) return retryDelayMs >= MIN_QUOTA_COOLDOWN_MS ? retryDelayMs : null;
+  // Không ghi thời gian: hết quota theo ngày thì khóa 1 giờ, còn lại coi là lỗi tạm thời
+  return /per day|perday|daily/i.test(error.message) ? 60 * 60 * 1000 : null;
+}
+
 /**
- * Gọi Gemini theo từng vòng: mỗi vòng thử lần lượt mỗi model một lần (model cấu hình trước, rồi model dự phòng
- * Google còn cho dùng). Gặp quá tải (503/429...) thì chuyển ngay sang model khác thay vì chờ cùng một model;
- * hết vòng mới chờ rồi thử lại. Toàn bộ nằm trong GEMINI_TOTAL_TIMEOUT_MS.
+ * Thử lần lượt các model của một nhà cung cấp AI theo từng vòng: mỗi vòng thử mỗi model một lần
+ * (gặp quá tải/timeout thì chuyển ngay sang model khác), hết vòng mới chờ rồi thử lại. Dừng ở deadline.
  */
-async function askGemini(prompt) {
-  const apiKey = getGeminiApiKey();
-  const deadline = Date.now() + GEMINI_TOTAL_TIMEOUT_MS;
+async function askWithModels({ name, apiKey, models, unavailableModels, loadMoreModels, call, retries, deadline, prompt }) {
   const errors = [];
   const failed = (message) => {
     if (message) errors.push(message);
@@ -661,30 +699,28 @@ async function askGemini(prompt) {
   };
   // Model trả lỗi không phải tạm thời (vd. JSON hỏng) thì bỏ qua trong request này
   const skippedModels = new Set();
-  let candidates = getGeminiModels().filter(name => !unavailableGeminiModels.has(name));
-  let fallbackLoaded = false;
+  let candidates = models.filter(model => !unavailableModels.has(model) && !isModelCoolingDown(name, model));
+  let moreModelsLoaded = !loadMoreModels;
 
-  const loadFallbackModels = async () => {
-    if (fallbackLoaded || GEMINI_MAX_FALLBACK_MODELS === 0) return;
-    fallbackLoaded = true;
+  const addMoreModels = async () => {
+    if (moreModelsLoaded) return;
+    moreModelsLoaded = true;
     try {
-      const extraModels = rankFallbackModels(await listGeminiModels(apiKey))
-        .filter(model => !candidates.includes(model))
-        .slice(0, GEMINI_MAX_FALLBACK_MODELS);
-      if (extraModels.length > 0) console.warn(`[gemini] Thêm model dự phòng: ${extraModels.join(', ')}`);
+      const extraModels = (await loadMoreModels()).filter(model => !candidates.includes(model));
+      if (extraModels.length > 0) console.warn(`[${name}] Thêm model dự phòng: ${extraModels.join(', ')}`);
       candidates = [...candidates, ...extraModels];
     } catch (error) {
-      errors.push('Tự tìm model Gemini dự phòng: ' + error.message);
+      errors.push(`Tự tìm model ${name} dự phòng: ${error.message}`);
     }
   };
 
-  if (candidates.length === 0) await loadFallbackModels();
+  if (candidates.length === 0) await addMoreModels();
 
-  for (let round = 0; round <= GEMINI_RETRIES; round += 1) {
+  for (let round = 0; round <= retries; round += 1) {
     if (round > 0) {
       const delayMs = Math.min(2000 * 2 ** (round - 1), 8000) + Math.floor(Math.random() * 500);
       if (deadline - Date.now() - delayMs < 5000) break;
-      console.warn(`[gemini] Mọi model đều lỗi tạm thời, thử lại vòng ${round + 1} sau ${delayMs}ms`);
+      console.warn(`[${name}] Mọi model đều lỗi tạm thời, thử lại vòng ${round + 1} sau ${delayMs}ms`);
       await wait(delayMs);
     }
 
@@ -692,26 +728,35 @@ async function askGemini(prompt) {
     // candidates có thể được nối thêm model dự phòng ngay trong vòng lặp
     for (let index = 0; index < candidates.length; index += 1) {
       const model = candidates[index];
-      if (unavailableGeminiModels.has(model) || skippedModels.has(model)) continue;
+      if (unavailableModels.has(model) || skippedModels.has(model) || isModelCoolingDown(name, model)) continue;
       const remainingMs = deadline - Date.now();
-      if (remainingMs < 5000) return failed(`Hết thời gian chờ AI (${Math.round(GEMINI_TOTAL_TIMEOUT_MS / 1000)}s).`);
+      if (remainingMs < 5000) return failed(`${name}: hết thời gian chờ AI.`);
 
       attempted = true;
-      const provider = { name: 'Gemini', model, apiKey };
+      const provider = { name, model, apiKey };
       try {
-        const parsed = extractJsonObject(await callAiProvider(provider, prompt, remainingMs - 2000));
+        const parsed = extractJsonObject(await call(provider, prompt, remainingMs - 2000));
         return { parsed, provider, errors };
       } catch (error) {
-        errors.push(`Gemini (${model})${round > 0 ? ` vòng ${round + 1}` : ''}: ${error.message}`);
+        const label = `${name} (${model})${round > 0 ? ` vòng ${round + 1}` : ''}`;
+        const cooldownMs = getQuotaCooldownMs(error);
+        if (cooldownMs !== null) {
+          modelCooldowns.set(`${name}:${model}`, Date.now() + cooldownMs);
+          console.warn(`[${name}] ${model} hết quota, tạm bỏ qua ${formatDuration(cooldownMs)}.`);
+          errors.push(`${label}: hết quota miễn phí, tạm bỏ qua model này khoảng ${formatDuration(cooldownMs)}.`);
+          await addMoreModels();
+          continue;
+        }
+        errors.push(`${label}: ${error.message}`);
         if (error.status === 404) {
-          unavailableGeminiModels.add(model);
-        } else if ([400, 401, 403].includes(error.status)) {
-          // Sai key, thiếu quyền, request không hợp lệ: đổi model hay thử lại cũng không giúp được
+          unavailableModels.add(model);
+        } else if (error.fatal || [400, 401, 403].includes(error.status)) {
+          // Sai key, thiếu quyền, bị chặn theo vị trí, request không hợp lệ: đổi model hay thử lại cũng không giúp được
           return failed();
         } else if (!isTransientGeminiError(error)) {
           skippedModels.add(model);
         }
-        await loadFallbackModels();
+        await addMoreModels();
       }
     }
     if (!attempted) break;
@@ -719,6 +764,177 @@ async function askGemini(prompt) {
 
   return failed();
 }
+
+async function askGemini(prompt, deadline) {
+  const apiKey = getGeminiApiKey();
+  return askWithModels({
+    name: 'Gemini',
+    apiKey,
+    models: getGeminiModels(),
+    unavailableModels: unavailableGeminiModels,
+    loadMoreModels: GEMINI_MAX_FALLBACK_MODELS > 0
+      ? async () => rankFallbackModels(await listGeminiModels(apiKey)).slice(0, GEMINI_MAX_FALLBACK_MODELS)
+      : null,
+    call: callAiProvider,
+    retries: GEMINI_RETRIES,
+    deadline,
+    prompt
+  });
+}
+
+// ---------------- OpenAI (GPT) ----------------
+const OPENAI_BASE_URL = String(process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1').replace(/\/+$/, '');
+const OPENAI_RETRIES = readNonNegativeIntEnv('OPENAI_RETRIES', 1);
+// Model OpenAI đã gỡ (404) và model không nhận reasoning_effort (400) thì ghi nhớ cho các lần sau
+const unavailableOpenAiModels = new Set();
+const modelsWithoutReasoningEffort = new Set();
+
+function getOpenAiApiKey() {
+  return String(process.env.OPENAI_API_KEY || '').trim();
+}
+
+function getOpenAiModels() {
+  const configured = String(process.env.OPENAI_MODELS || process.env.OPENAI_MODEL || 'gpt-4o-mini');
+  return configured.split(',').map(model => model.trim()).filter(Boolean);
+}
+
+// Thử thêm khi model cấu hình lỗi (vd. bị OpenAI gỡ). Để trống = mặc định, "off" = không thử thêm.
+function getOpenAiFallbackModels() {
+  const configured = String(process.env.OPENAI_FALLBACK_MODELS || '').trim() || 'gpt-4.1-mini,gpt-5-mini';
+  if (configured.toLowerCase() === 'off') return [];
+  return configured.split(',').map(model => model.trim()).filter(Boolean);
+}
+
+function getOpenAiTimeoutMs() {
+  const timeout = Number(process.env.OPENAI_TIMEOUT_MS || 45000);
+  return Number.isFinite(timeout) && timeout > 0 ? timeout : 45000;
+}
+
+function getOpenAiMaxTokens() {
+  const maxTokens = Number(process.env.OPENAI_MAX_TOKENS || 4096);
+  return Number.isFinite(maxTokens) && maxTokens > 0 ? maxTokens : 4096;
+}
+
+// Model suy luận (o1/o3/o4, gpt-5...) mặc định nghĩ lâu: yêu cầu mức thấp cho trắc nghiệm
+function getReasoningEffort(model = '') {
+  const effort = String(process.env.OPENAI_REASONING_EFFORT || 'low').trim().toLowerCase();
+  if (!effort || effort === 'off' || modelsWithoutReasoningEffort.has(model)) return null;
+  return /^(o\d|gpt-5)/.test(model) ? effort : null;
+}
+
+async function callOpenAI(provider, prompt, maxTimeoutMs = Infinity) {
+  const startedAt = Date.now();
+  const timeoutMs = Math.max(1000, Math.min(getOpenAiTimeoutMs(), maxTimeoutMs));
+
+  for (;;) {
+    const reasoningEffort = getReasoningEffort(provider.model);
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort('OpenAI quá thời gian phản hồi'), Math.max(1000, timeoutMs - (Date.now() - startedAt)));
+    let response;
+    try {
+      response = await fetch(`${OPENAI_BASE_URL}/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${provider.apiKey}` },
+        body: JSON.stringify({
+          model: provider.model,
+          messages: [
+            { role: 'system', content: 'Ban la tro ly hoc tap. Chi tra ve mot JSON object hop le theo dung cau truc duoc yeu cau.' },
+            { role: 'user', content: prompt }
+          ],
+          response_format: { type: 'json_object' },
+          max_completion_tokens: getOpenAiMaxTokens(),
+          ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {})
+        }),
+        signal: controller.signal
+      });
+    } catch (error) {
+      throw Object.assign(
+        new Error('không phản hồi sau ' + timeoutMs + 'ms: ' + (error.message || 'timeout')),
+        { transient: true }
+      );
+    } finally {
+      clearTimeout(timeoutId);
+    }
+    const data = await response.json().catch(() => null);
+    if (!response.ok) {
+      const detail = data?.error?.message || JSON.stringify(data);
+      if (response.status === 400 && reasoningEffort && /reasoning_effort|reasoning effort/i.test(detail)) {
+        console.warn(`[OpenAI] ${provider.model} không nhận reasoning_effort, gửi lại không kèm.`);
+        modelsWithoutReasoningEffort.add(provider.model);
+        continue;
+      }
+      // OpenAI cũng chặn theo vị trí IP của server (mã unsupported_country_region_territory)
+      if (data?.error?.code === 'unsupported_country_region_territory' || /country, region, or territory not supported/i.test(detail)) {
+        throw Object.assign(new Error(
+          `API lỗi ${response.status}: OpenAI chặn theo vị trí IP của server (${detail}).`
+        ), { status: response.status });
+      }
+      if (data?.error?.code === 'insufficient_quota') {
+        throw Object.assign(new Error(`API lỗi ${response.status}: tài khoản OpenAI hết hạn mức/chưa nạp tiền (${detail}).`), { status: response.status, fatal: true });
+      }
+      // model_not_found trả 404: chuyển sang model khác
+      throw Object.assign(new Error(`API lỗi ${response.status}: ${detail}`), { status: response.status });
+    }
+    return data?.choices?.[0]?.message?.content || '';
+  }
+}
+
+async function askOpenAI(prompt, deadline) {
+  return askWithModels({
+    name: 'OpenAI',
+    apiKey: getOpenAiApiKey(),
+    models: getOpenAiModels(),
+    unavailableModels: unavailableOpenAiModels,
+    loadMoreModels: async () => getOpenAiFallbackModels(),
+    call: callOpenAI,
+    retries: OPENAI_RETRIES,
+    deadline,
+    prompt
+  });
+}
+
+// ---------------- Chọn nhà cung cấp AI ----------------
+const AI_PROVIDERS = {
+  gemini: { isConfigured: () => Boolean(getGeminiApiKey()), ask: askGemini },
+  openai: { isConfigured: () => Boolean(getOpenAiApiKey()), ask: askOpenAI }
+};
+
+// Thứ tự thử: AI_PROVIDERS=gemini,openai (mặc định). Chỉ dùng nhà cung cấp đã có API key.
+function getConfiguredAiProviders() {
+  const order = String(process.env.AI_PROVIDERS || 'gemini,openai')
+    .split(',')
+    .map(name => name.trim().toLowerCase())
+    .filter(name => AI_PROVIDERS[name]);
+  return [...new Set(order)].filter(name => AI_PROVIDERS[name].isConfigured());
+}
+
+function hasAnyAiProvider() {
+  return getConfiguredAiProviders().length > 0;
+}
+
+/**
+ * Hỏi lần lượt các nhà cung cấp AI (mặc định Gemini rồi OpenAI) trong cùng một giới hạn thời gian.
+ * Nhà cung cấp chưa phải cuối cùng chỉ được dùng tối đa ~60% thời gian còn lại để luôn chừa phần cho dự phòng.
+ */
+async function askAi(prompt) {
+  const finalDeadline = Date.now() + GEMINI_TOTAL_TIMEOUT_MS;
+  const providers = getConfiguredAiProviders();
+  const errors = [];
+  for (let index = 0; index < providers.length; index += 1) {
+    const isLast = index === providers.length - 1;
+    const remainingMs = finalDeadline - Date.now();
+    if (remainingMs < 5000) {
+      errors.push('Hết thời gian chờ AI.');
+      break;
+    }
+    const deadline = isLast ? finalDeadline : Date.now() + Math.round(remainingMs * 0.6);
+    const result = await AI_PROVIDERS[providers[index]].ask(prompt, deadline);
+    errors.push(...result.errors);
+    if (result.parsed) return { ...result, errors };
+  }
+  return { parsed: null, provider: null, errors };
+}
+
 
 function getGeminiTimeoutMs() {
   const timeout = Number(process.env.GEMINI_TIMEOUT_MS || 60000);
@@ -899,17 +1115,17 @@ export async function solveAttemptQuestions(payload = {}) {
   const hasOtherAnswers = matchedAnswers.length > 0 || unavailableAnswers.length > 0;
 
   if (aiQuestions.length > 0) {
-    if (!getGeminiApiKey()) {
+    if (!hasAnyAiProvider()) {
       if (hasOtherAnswers) return buildResult();
-      throw httpError(503, 'Backend chưa cấu hình GEMINI_API_KEY. Hãy thêm Gemini API key vào biến môi trường.');
+      throw httpError(503, 'Backend chưa cấu hình GEMINI_API_KEY hoặc OPENAI_API_KEY. Hãy thêm API key vào biến môi trường.');
     }
 
-    // Gọi song song theo từng nhóm nhỏ: prompt ngắn thì Gemini trả lời nhanh hơn nhiều,
+    // Gọi song song theo từng nhóm nhỏ: prompt ngắn thì AI trả lời nhanh hơn nhiều,
     // và một nhóm chậm/lỗi không làm mất đáp án của các nhóm khác
     const batchResults = await runWithConcurrency(
       splitIntoAiBatches(aiQuestions),
       GEMINI_CONCURRENCY,
-      async batch => ({ batch, ...(await askGemini(buildPrompt(batch))) })
+      async batch => ({ batch, ...(await askAi(buildPrompt(batch))) })
     );
     const failedBatches = batchResults.filter(result => !result.parsed);
     const failedCount = failedBatches.reduce((total, result) => total + result.batch.length, 0);
