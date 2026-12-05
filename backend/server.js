@@ -14,7 +14,6 @@ import { telegramApiNotifier } from './middleware/telegramApiNotifier.js';
 import { getDbHealth, readDb } from './services/dbService.js';
 import { flushApiStats, getDailyApiStats, resetDailyApiStats } from './services/apiStatsService.js';
 import { formatDailyApiReport, isTelegramConfigured, sendTelegramDocument, sendTelegramMessage } from './services/telegramService.js';
-import { isAdminKeyConfigured, requireAdminKey } from './middleware/adminAuth.js';
 
 const app = express();
 const __filename = fileURLToPath(import.meta.url);
@@ -124,7 +123,7 @@ app.use(cors({
   // Để trống CORS_ORIGINS thì cho phép mọi origin (frontend deploy riêng, local dev)
   origin: CORS_ORIGINS.length > 0 ? CORS_ORIGINS : '*',
   methods: ['GET', 'POST', 'PUT', 'DELETE'],
-  allowedHeaders: ['Content-Type', 'X-Admin-Key']
+  allowedHeaders: ['Content-Type']
 }));
 
 app.use(express.json({ limit: process.env.JSON_BODY_LIMIT || '10mb' }));
@@ -154,9 +153,8 @@ app.get('/api/health/db', async (req, res, next) => {
   }
 });
 
-// Chẩn đoán: IP/quốc gia mà server dùng khi gọi ra ngoài (Gemini chặn theo vị trí IP này).
-// Cần admin key vì trả về IP của server.
-app.get('/api/health/egress', requireAdminKey, async (req, res, next) => {
+// Chẩn đoán: IP/quốc gia mà server dùng khi gọi ra ngoài (Gemini chặn theo vị trí IP này)
+app.get('/api/health/egress', async (req, res, next) => {
   try {
     const response = await fetch('https://ipinfo.io/json', { signal: AbortSignal.timeout(10000) });
     const info = await response.json();
@@ -199,11 +197,6 @@ app.use(errorHandler);
 
 const server = app.listen(PORT, () => {
   console.log(`Server is running at: http://localhost:${PORT}`);
-  if (!isAdminKeyConfigured()) {
-    console.warn(process.env.NODE_ENV === 'production'
-      ? '[security] ADMIN_API_KEY chua duoc cau hinh: cac thao tac them/sua cau hoi se bi chan.'
-      : '[security] ADMIN_API_KEY chua duoc cau hinh: cac thao tac them/sua cau hoi dang mo (chi nen dung khi dev local).');
-  }
 });
 
 // Render gửi SIGTERM khi deploy/restart. Ngừng nhận request mới nhưng chờ các request đang chạy

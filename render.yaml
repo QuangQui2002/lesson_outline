@@ -26,11 +26,6 @@ services:
       - key: VITE_API_BASE_URL
         value: /api
 
-      # Bảo vệ thao tác thêm/sửa câu hỏi. Render tự sinh giá trị ngẫu nhiên; xem trong tab Environment
-      # rồi nhập vào dashboard khi được hỏi.
-      - key: ADMIN_API_KEY
-        generateValue: true
-
       # Supabase (bắt buộc ở production, nếu thiếu backend sẽ ghi vào db.json và mất khi redeploy)
       - key: SUPABASE_URL
         sync: false
