@@ -14,7 +14,7 @@ import { telegramApiNotifier } from './middleware/telegramApiNotifier.js';
 import { getDbHealth, readDb } from './services/dbService.js';
 import { flushApiStats, getDailyApiStats, resetDailyApiStats } from './services/apiStatsService.js';
 import { formatDailyApiReport, isTelegramConfigured, sendTelegramDocument, sendTelegramMessage } from './services/telegramService.js';
-import { isAdminKeyConfigured } from './middleware/adminAuth.js';
+import { isAdminKeyConfigured, requireAdminKey } from './middleware/adminAuth.js';
 
 const app = express();
 const __filename = fileURLToPath(import.meta.url);
@@ -148,6 +148,28 @@ app.get('/api/health/db', async (req, res, next) => {
     res.status(health.connected ? 200 : 503).json({
       success: health.connected,
       data: health
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// Chẩn đoán: IP/quốc gia mà server dùng khi gọi ra ngoài (Gemini chặn theo vị trí IP này).
+// Cần admin key vì trả về IP của server.
+app.get('/api/health/egress', requireAdminKey, async (req, res, next) => {
+  try {
+    const response = await fetch('https://ipinfo.io/json', { signal: AbortSignal.timeout(10000) });
+    const info = await response.json();
+    res.json({
+      success: true,
+      data: {
+        ip: info.ip,
+        country: info.country,
+        region: info.region,
+        city: info.city,
+        org: info.org,
+        note: 'Gemini API chi nhan request tu cac quoc gia trong https://ai.google.dev/gemini-api/docs/available-regions (vd: SG, US, DE, VN; khong co HK, CN).'
+      }
     });
   } catch (error) {
     next(error);

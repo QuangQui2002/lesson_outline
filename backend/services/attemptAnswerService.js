@@ -842,6 +842,13 @@ async function callGemini(provider, prompt, maxTimeoutMs = Infinity) {
         modelsWithoutThinkingConfig.add(provider.model);
         continue;
       }
+      if (/user location is not supported/i.test(detail)) {
+        // Google chặn theo vị trí IP của server (không phải của người dùng extension): đổi model/thử lại vô ích
+        throw Object.assign(new Error(
+          `API lỗi ${response.status}: Google chặn Gemini theo vị trí IP của server (${detail}). ` +
+          'Server đang gọi ra Internet từ vùng Gemini không hỗ trợ; kiểm tra /api/health/egress và đổi region server.'
+        ), { status: response.status });
+      }
       throw Object.assign(new Error(`API lỗi ${response.status}: ${detail}`), { status: response.status });
     }
     return data?.candidates?.[0]?.content?.parts?.map(part => part.text || '').join('\n') || '';
