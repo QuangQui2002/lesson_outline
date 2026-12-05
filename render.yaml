@@ -3,7 +3,7 @@
 # Các biến có "sync: false" sẽ được Render hỏi giá trị khi tạo Blueprint lần đầu.
 services:
   - type: web
-    # Nếu Google/OpenAI chặn theo vị trí IP của Render Singapore: tạo service mới ở region oregon (đổi cả name),
+    # Nếu Google chặn Gemini theo vị trí IP của Render Singapore: tạo service mới ở region oregon (đổi cả name),
     # vì Render không đổi được region của service đang chạy.
     name: lesson-outline
     runtime: node
@@ -44,16 +44,6 @@ services:
         value: "45000"
       - key: GEMINI_THINKING_LEVEL
         value: low
-
-      # OpenAI (GPT): dùng khi Gemini lỗi/bị chặn. Thứ tự thử theo AI_PROVIDERS.
-      - key: OPENAI_API_KEY
-        sync: false
-      - key: OPENAI_MODEL
-        value: gpt-4o-mini
-      - key: OPENAI_TIMEOUT_MS
-        value: "45000"
-      - key: AI_PROVIDERS
-        value: gemini,openai
 
       # Telegram: báo lỗi API + báo cáo/backup hằng ngày (để trống nếu không dùng)
       - key: TELEGRAM_BOT_TOKEN
