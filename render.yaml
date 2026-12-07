@@ -17,8 +17,7 @@ services:
       npm run build --prefix frontend
     startCommand: npm start --prefix backend
     healthCheckPath: /api/ping
-    # Khi deploy/restart, cho server tối đa 180s để trả nốt các request giải đáp án AI đang chạy
-    maxShutdownDelaySeconds: 180
+    # Không dùng maxShutdownDelaySeconds: gói free không hỗ trợ (Render chỉ chờ ~30s khi deploy/restart)
     envVars:
       - key: NODE_VERSION
         value: "22"
@@ -63,3 +62,6 @@ services:
         value: 10mb
       - key: MAX_QUESTION_TEXT_CHARS
         value: "50000"
+      # Gói free chỉ cho ~30s để tắt server: chờ request đang chạy tối đa 25s rồi ghi thống kê và tắt
+      - key: SHUTDOWN_GRACE_MS
+        value: "25000"
