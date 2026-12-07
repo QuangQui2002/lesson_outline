@@ -3,12 +3,12 @@
 # Các biến có "sync: false" sẽ được Render hỏi giá trị khi tạo Blueprint lần đầu.
 services:
   - type: web
-    # Nếu Google chặn Gemini theo vị trí IP của Render Singapore: tạo service mới ở region oregon (đổi cả name),
-    # vì Render không đổi được region của service đang chạy.
-    name: lesson-outline
+    # Chạy ở Mỹ: Google chặn Gemini API với IP của Render Singapore ("User location is not supported").
+    # Render không đổi được region của service đang chạy nên đây là service mới (tên khác service Singapore cũ).
+    name: lesson-outline-us
     runtime: node
     plan: free
-    region: singapore
+    region: oregon
     branch: main
     autoDeploy: true
     buildCommand: >-
