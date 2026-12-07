@@ -155,18 +155,31 @@ app.get('/api/health/db', async (req, res, next) => {
 });
 
 // Chẩn đoán: IP/quốc gia mà server dùng khi gọi ra ngoài (Gemini chặn theo vị trí IP này)
+// ipinfo đôi khi không trả thông tin cho IP dùng chung của Render (giới hạn lượt gọi): thử thêm ipapi.co
+async function lookupEgressLocation() {
+  const providers = [
+    { url: 'https://ipinfo.io/json', map: info => ({ ip: info.ip, country: info.country, region: info.region, city: info.city, org: info.org }) },
+    { url: 'https://ipapi.co/json/', map: info => ({ ip: info.ip, country: info.country_code, region: info.region, city: info.city, org: info.org }) }
+  ];
+  for (const provider of providers) {
+    try {
+      const response = await fetch(provider.url, { signal: AbortSignal.timeout(10000), headers: { 'User-Agent': 'lesson-outline-diagnostic/1.0' } });
+      const location = provider.map(await response.json());
+      if (location.country) return { ...location, source: new URL(provider.url).hostname };
+    } catch (error) {
+      // thử nguồn tiếp theo
+    }
+  }
+  return { source: 'none', error: 'Không tra được vị trí IP từ ipinfo.io và ipapi.co.' };
+}
+
 app.get('/api/health/egress', async (req, res, next) => {
   try {
-    const response = await fetch('https://ipinfo.io/json', { signal: AbortSignal.timeout(10000) });
-    const info = await response.json();
+    const location = await lookupEgressLocation();
     res.json({
       success: true,
       data: {
-        ip: info.ip,
-        country: info.country,
-        region: info.region,
-        city: info.city,
-        org: info.org,
+        ...location,
         note: 'Gemini API chi nhan request tu cac quoc gia trong https://ai.google.dev/gemini-api/docs/available-regions (vd: SG, US, DE, VN; khong co HK, CN).'
       }
     });

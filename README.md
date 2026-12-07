@@ -115,7 +115,7 @@ File [render.yaml](render.yaml) ở thư mục gốc tạo một web service Nod
 3. Render hỏi các biến `sync: false`: điền `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `GEMINI_API_KEY`, và `TELEGRAM_BOT_TOKEN`/`TELEGRAM_CHAT_ID` nếu dùng.
 4. Sau khi deploy xong, mở `https://<tên-service>.onrender.com/api/health/db` để kiểm tra kết nối Supabase.
 
-Nếu URL service mới khác `lesson-outline-8t1c.onrender.com`, cần sửa `SERVER_BACKEND_URL` trong [support_lms_extension/background.js](support_lms_extension/background.js) và `host_permissions` trong [support_lms_extension/manifest.json](support_lms_extension/manifest.json).
+Nếu URL service mới khác `lesson-outline-us.onrender.com`, cần sửa `SERVER_BACKEND_URL` trong [support_lms_extension/background.js](support_lms_extension/background.js) và `host_permissions` trong [support_lms_extension/manifest.json](support_lms_extension/manifest.json).
 
 Khi nâng cấp từ bản cũ, chạy lại [backend/supabase/schema.sql](backend/supabase/schema.sql) trong Supabase SQL Editor (thêm unique index tên môn không phân biệt hoa thường, thứ tự ổn định khi phân trang, bỏ SVG khỏi bucket ảnh).
 
@@ -130,7 +130,7 @@ Khi nâng cấp từ bản cũ, chạy lại [backend/supabase/schema.sql](backe
 Build production mặc định đọc `frontend/.env.production`. Nếu frontend và backend deploy riêng, có thể override biến môi trường trên hosting provider:
 
 ```env
-VITE_API_BASE_URL=https://lesson-outline-8t1c.onrender.com/api
+VITE_API_BASE_URL=https://lesson-outline-us.onrender.com/api
 ```
 
 Lưu ý: với Vite, biến `VITE_*` được nhúng lúc build. Sau khi thêm hoặc sửa biến môi trường, cần redeploy frontend.
@@ -145,7 +145,7 @@ SUPABASE_SERVICE_ROLE_KEY=your-service-role-key
 Có thể kiểm tra backend bằng:
 
 ```text
-https://lesson-outline-8t1c.onrender.com/api/health/db
+https://lesson-outline-us.onrender.com/api/health/db
 ```
 
 Nếu trả `success: true`, backend đã kết nối Supabase thành công.

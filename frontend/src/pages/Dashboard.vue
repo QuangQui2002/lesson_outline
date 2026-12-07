@@ -227,7 +227,7 @@ export default {
       jsonImportText: '',
       jsonImportPreview: null,
       extensionInfo: {
-        version: '1.0.26',
+        version: '1.0.27',
         downloadUrl: '/downloads/support_lms_extension.zip',
       },
       editingQuestion: null
