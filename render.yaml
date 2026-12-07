@@ -38,7 +38,7 @@ services:
       - key: GEMINI_API_KEY
         sync: false
       - key: GEMINI_MODELS
-        value: gemini-flash-latest
+        value: gemini-flash-lite-latest,gemini-flash-latest
       # Một lần gọi Gemini tối đa 45s, để model chậm còn chừa thời gian cho model dự phòng (tổng tối đa 150s)
       - key: GEMINI_TIMEOUT_MS
         value: "45000"

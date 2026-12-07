@@ -351,11 +351,21 @@ function createAudioPlayer(source = '') {
   return `<audio controls preload="metadata" src="${escapedSource}" data-audio-key="${audioKey}"></audio>`;
 }
 
+const PLAIN_AUDIO_URL_PATTERN = /https:\/\/[^\s<>'"]{1,2048}?\.(?:mp3|m4a|aac|ogg|oga|wav|webm)(?:\?[^\s<>'"]{0,2048})?/gi;
+
+/**
+ * Đưa mọi audio về dạng <audio data-audio-key="link gốc">: link <a> và cả link audio viết dạng chữ
+ * (vd. "Intro: https://.../intro.mp3"). Khi lưu, link được thay bằng link Supabase; data-audio-key giữ
+ * link gốc của LMS để lúc làm bài so khớp được. Link nằm trong thuộc tính của thẻ HTML thì giữ nguyên.
+ */
 function normalizeQuestionAudioHtml(content = '') {
-  return String(content || '').replace(/<a\b[^>]*href=["']([^"']+)["'][^>]*>[\s\S]*?<\/a>/gi, (link, href) => {
+  const withLinkPlayers = String(content || '').replace(/<a\b[^>]*href=["']([^"']+)["'][^>]*>[\s\S]*?<\/a>/gi, (link, href) => {
     const source = normalizeAudioKey(href);
     return isAudioUrl(source) ? createAudioPlayer(source) : link;
   });
+  return withLinkPlayers.replace(/(<[^>]*>)|([^<]+)/g, (part, tag, text) => (
+    tag ? tag : text.replace(PLAIN_AUDIO_URL_PATTERN, url => createAudioPlayer(url))
+  ));
 }
 
 function stripHtmlPreservingImages(html = '') {
@@ -485,8 +495,17 @@ async function buildImportAnalysis(sourceQuestions, existingQuestions, subjectId
       continue;
     }
 
-    const duplicateQuestion = await findExactQuestion(normalized.content, candidates);
     const target = prepareQuestionCandidate(normalized);
+    // Cùng mã câu hỏi LMS và cùng nội dung chữ: là câu đã có, kể cả khi link ảnh/audio đã lưu khác link gốc
+    // (câu import trước đây bị thay link audio dạng chữ bằng link Supabase)
+    const sameSourceCandidate = sourceQuestion.id !== undefined && sourceQuestion.id !== null
+      ? candidates.find(candidate => candidate.sourceId !== undefined && candidate.sourceId !== null
+        && String(candidate.sourceId) === String(sourceQuestion.id)
+        && candidate.normalizedContent === target.normalizedContent)
+      : null;
+    const duplicateQuestion = sameSourceCandidate
+      ? { id: sameSourceCandidate.id, content: sameSourceCandidate.content, similarity: 1 }
+      : await findExactQuestion(normalized.content, candidates);
     let closest = duplicateQuestion ? { similarity: 1, mediaMatch: true, matchedId: duplicateQuestion.id } : null;
     if (!closest) {
       for (let candidateIndex = 0; candidateIndex < candidates.length; candidateIndex += 1) {

@@ -10,6 +10,8 @@ const MULTI_PART_SIMILARITY_THRESHOLD = 0.9;
 const GEMINI_API_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
 // Alias của Google luôn trỏ tới bản Gemini Flash mới nhất
 const DEFAULT_GEMINI_MODEL = 'gemini-flash-latest';
+// Mặc định: Flash-Lite trước (nhanh, ít quá tải; đủ tốt cho trắc nghiệm), Flash làm dự phòng
+const DEFAULT_GEMINI_MODELS = 'gemini-flash-lite-latest,gemini-flash-latest';
 
 const STORED_QUESTION_SIMILARITY_THRESHOLD = 0.5;
 const IMAGE_URL_PATTERN = /https:\/\/[^\s<>'"]{1,2048}?\.(?:png|jpe?g|gif|webp|svg|bmp)(?:\?[^\s<>'"]{0,2048})?/gi;
@@ -449,8 +451,15 @@ function findStoredAnswer(question = {}, preparedStoredQuestions = []) {
   let bestMatch = null;
 
   for (const { storedQuestion, imageKeys, audioKeys, compareText: stemCompareText, fullCompareText } of preparedStoredQuestions) {
-    if (!hasSameMediaKeyLists(question.imageKeys, imageKeys)) continue;
-    if (!hasSameMediaKeyLists(question.audioKeys, audioKeys)) continue;
+    const sameSourceId = question.id !== null && question.id !== undefined
+      && storedQuestion.sourceId !== null && storedQuestion.sourceId !== undefined
+      && String(question.id) === String(storedQuestion.sourceId);
+    // Cùng mã câu hỏi LMS thì không cần so link ảnh/audio: câu import trước đây có thể đã mất link gốc
+    // (link dạng chữ bị thay bằng link Supabase), nhưng vẫn phải giống nội dung ở bước dưới
+    if (!sameSourceId) {
+      if (!hasSameMediaKeyLists(question.imageKeys, imageKeys)) continue;
+      if (!hasSameMediaKeyLists(question.audioKeys, audioKeys)) continue;
+    }
     const compareText = isMultiPart ? fullCompareText : stemCompareText;
     // Bỏ qua sớm khi cận trên của độ giống không thể vượt ngưỡng hoặc kết quả tốt nhất hiện có
     const upperBound = similarityUpperBound(questionCompareText, compareText);
@@ -458,9 +467,6 @@ function findStoredAnswer(question = {}, preparedStoredQuestions = []) {
     if (bestMatch && upperBound + 0.02 <= bestMatch.score) continue;
     const similarity = similarityRatio(questionCompareText, compareText);
     if (similarity < similarityThreshold) continue;
-    const sameSourceId = question.id !== null && question.id !== undefined
-      && storedQuestion.sourceId !== null && storedQuestion.sourceId !== undefined
-      && String(question.id) === String(storedQuestion.sourceId);
     // Đề ngắn/chung chung ("Phát biểu nào sau đây là ĐÚNG?") trùng ở rất nhiều câu khác nhau:
     // chỉ nhận khi đáp án đã lưu khớp một lựa chọn của câu hiện tại
     if (needsOptionCheck && !sameSourceId
@@ -551,7 +557,7 @@ function createUnavailableAudioAnswer(question = {}) {
 }
 
 function getGeminiModels() {
-  const models = process.env.GEMINI_MODELS || process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL;
+  const models = process.env.GEMINI_MODELS || process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODELS;
   return models.split(',').map(model => model.trim()).filter(Boolean);
 }
 

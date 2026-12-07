@@ -315,7 +315,8 @@ function showImportNotification(result = {}, questionCount = 0) {
   const resultItems = questionResults.map(item => {
     const status = item.status === 'imported' ? 'Đã import'
       : item.status === 'duplicate' ? 'Bỏ qua: trùng 100%'
-        : item.status === 'missing_required' ? 'Bỏ qua: thiếu dữ liệu' : 'Chưa import';
+        : item.status === 'missing_required' ? 'Bỏ qua: thiếu dữ liệu'
+          : item.status === 'too_large' ? 'Bỏ qua: nội dung quá dài' : 'Chưa import';
     const percent = typeof item.similarity === 'number'
       ? (Math.floor(item.similarity * 10000) / 100).toLocaleString('vi-VN', { maximumFractionDigits: 2 }) + '%'
       : 'chưa xác định';
@@ -540,7 +541,7 @@ function renderAiAnswerPanel(answers = [], meta = {}) {
         <div class="lms-ai-answer-item lms-ai-answer-item--unavailable">
           <strong>C\u00e2u ${escapeHtml(answer.slot)} <em>Chưa có thông tin</em></strong>
           ${questionHtml ? `<div class="lms-ai-question-text">${questionHtml}</div>` : ''}
-          <div class="lms-ai-answer-warning">Chưa tìm thấy câu hỏi có cùng nội dung và URL âm thanh trong Lesson Outline.</div>
+          <div class="lms-ai-answer-warning">Câu nghe: AI không nghe được audio nên chỉ lấy đáp án từ ngân hàng câu hỏi, và chưa tìm thấy câu này. Hãy import trang review của bài có câu này trước.</div>
         </div>`;
       }
       if (!isDatabaseAnswer) {
@@ -549,7 +550,7 @@ function renderAiAnswerPanel(answers = [], meta = {}) {
           <strong>C\u00e2u ${escapeHtml(answer.slot)}: ${escapeHtml(answer.answerLabel || '')} <em>AI</em></strong>
           ${questionHtml ? `<div class="lms-ai-question-text">${questionHtml}</div>` : ''}
           <p>${escapeHtml(answer.answerText || 'Kh\u00f4ng c\u00f3 n\u1ed9i dung \u0111\u00e1p \u00e1n.').replace(/\n/g, '<br>')}</p>
-          ${answer.explanation ? `<small>${escapeHtml(answer.explanation)}</small>` : ''}
+          ${answer.explanation ? `<small>${escapeHtml(answer.explanation).replace(/\n/g, '<br>')}</small>` : ''}
         </div>`;
       }
 
@@ -580,7 +581,8 @@ function renderAiAnswerPanel(answers = [], meta = {}) {
       <span>Đáp án câu hỏi</span>
       <button id="lms-ai-answer-close" type="button" title="Đóng">×</button>
     </div>
-    <div class="lms-ai-answer-summary">${meta.databaseCount || 0} câu từ hệ thống • ${meta.aiCount || 0} câu dùng AI</div>
+    <div class="lms-ai-answer-summary">${meta.databaseCount || 0} câu từ hệ thống • ${meta.aiCount || 0} câu dùng AI${meta.unavailableCount ? ` • ${meta.unavailableCount} câu nghe chưa có đáp án` : ''}</div>
+    ${meta.skippedCount ? `<div class="lms-ai-answer-warning">Bỏ qua ${meta.skippedCount} câu không có lựa chọn để trả lời (vd. tự luận).</div>` : ''}
     ${formatSubjectScope(meta.subjectScope)}
     ${meta.aiError ? `<div class="lms-ai-answer-warning">${escapeHtml(meta.aiError)}</div>` : ''}
     <div class="lms-ai-answer-body">${answerItems}</div>
@@ -640,7 +642,17 @@ async function collectLiveAttemptQuestions() {
   return { ...payload, questions, totalquestions: questions.length };
 }
 
-async function solveLiveAttemptQuestions() {
+let solveInFlight = null;
+
+function solveLiveAttemptQuestions() {
+  if (solveInFlight) return solveInFlight;
+  solveInFlight = runSolveLiveAttemptQuestions().finally(() => {
+    solveInFlight = null;
+  });
+  return solveInFlight;
+}
+
+async function runSolveLiveAttemptQuestions() {
   renderAiStatusPanel('Đang tải câu hỏi từ LMS...', 'loading');
   try {
     const selectionAttemptId = getLiveAttemptIdFromUrl();
@@ -650,9 +662,11 @@ async function solveLiveAttemptQuestions() {
     const response = await chrome.runtime.sendMessage({ type: 'SOLVE_ATTEMPT_QUESTIONS', attemptJson });
     if (!response?.ok) throw new Error(response?.message || 'Không lấy được đáp án AI.');
     const result = response.data?.data || {};
-    const answers = (result.answers || []).filter(answer => answer.source !== 'unavailable')
+    const answers = (result.answers || [])
       .map(answer => ({ ...matchStoredAnswerOption(answer, attemptJson.questions || []), selectionAttemptId }));
-    renderAiAnswerPanel(answers, result);
+    // Backend bỏ qua câu không có lựa chọn để trả lời (vd. tự luận): báo số câu thay vì im lặng
+    const skippedCount = Math.max(0, (attemptJson.questions?.length || 0) - (Number(result.totalQuestions) || 0));
+    renderAiAnswerPanel(answers, { ...result, skippedCount });
     setStatus('Đã nhận ' + answers.length + ' đáp án (' + (result.databaseCount || 0) + ' từ hệ thống, ' + (result.aiCount || 0) + ' từ AI).', 'success');
   } catch (error) {
     renderAiStatusPanel('Lỗi: ' + error.message, 'error');

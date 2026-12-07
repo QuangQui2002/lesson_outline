@@ -11,6 +11,7 @@ import ocrRoutes from './routes/ocrRoutes.js';
 import attemptAnswerRoutes from './routes/attemptAnswerRoutes.js';
 import { errorHandler } from './middleware/errorHandler.js';
 import { telegramApiNotifier } from './middleware/telegramApiNotifier.js';
+import { rateLimit } from './middleware/rateLimit.js';
 import { getDbHealth, readDb } from './services/dbService.js';
 import { flushApiStats, getDailyApiStats, resetDailyApiStats } from './services/apiStatsService.js';
 import { formatDailyApiReport, isTelegramConfigured, sendTelegramDocument, sendTelegramMessage } from './services/telegramService.js';
@@ -169,6 +170,47 @@ app.get('/api/health/egress', async (req, res, next) => {
         note: 'Gemini API chi nhan request tu cac quoc gia trong https://ai.google.dev/gemini-api/docs/available-regions (vd: SG, US, DE, VN; khong co HK, CN).'
       }
     });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// Chẩn đoán: server gọi thử Gemini với vài model (câu hỏi rất ngắn) để xem model nào dùng được từ server.
+// Mỗi model tốn 1 request quota nên giới hạn số model và số lần gọi.
+const GEMINI_DIAGNOSTIC_DEFAULT_MODELS = ['gemini-flash-lite-latest', 'gemini-3.5-flash-lite', 'gemini-flash-latest'];
+const geminiDiagnosticLimiter = rateLimit({ windowMs: 60000, max: 3, message: 'Chỉ được chạy chẩn đoán Gemini 3 lần mỗi phút.' });
+app.get('/api/health/gemini', geminiDiagnosticLimiter, async (req, res, next) => {
+  try {
+    const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '';
+    if (!apiKey) return res.status(503).json({ success: false, message: 'Server chưa cấu hình GEMINI_API_KEY.' });
+    const requestedModels = String(req.query.models || '').split(',').map(model => model.trim()).filter(Boolean);
+    const models = (requestedModels.length > 0 ? requestedModels : GEMINI_DIAGNOSTIC_DEFAULT_MODELS)
+      .filter(model => /^[a-z0-9.-]{1,64}$/i.test(model))
+      .slice(0, 5);
+    const results = await Promise.all(models.map(async model => {
+      const startedAt = Date.now();
+      try {
+        const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+          body: JSON.stringify({ contents: [{ parts: [{ text: '2 + 2 = ? Chi tra loi mot so.' }] }], generationConfig: { maxOutputTokens: 256 } }),
+          signal: AbortSignal.timeout(30000)
+        });
+        const data = await response.json().catch(() => null);
+        return {
+          model,
+          ok: response.ok,
+          status: response.status,
+          ms: Date.now() - startedAt,
+          result: response.ok
+            ? String(data?.candidates?.[0]?.content?.parts?.map(part => part.text || '').join('') || '').trim().slice(0, 40)
+            : String(data?.error?.message || '').split('\n')[0].slice(0, 160)
+        };
+      } catch (error) {
+        return { model, ok: false, status: null, ms: Date.now() - startedAt, result: error.message };
+      }
+    }));
+    res.json({ success: true, data: { workingModels: results.filter(item => item.ok).map(item => item.model), results } });
   } catch (error) {
     next(error);
   }
