@@ -43,7 +43,7 @@
               placeholder="Khác"
             />
             <datalist id="quizNameOptions">
-              <option v-for="quizName in quizNames" :key="quizName" :value="quizName"></option>
+              <option v-for="quizName in quizNameOptions" :key="quizName" :value="quizName"></option>
             </datalist>
             <span style="font-size: 0.75rem; color: var(--text-muted); margin-top: 0.25rem;">
               Neu de trong, cau hoi se thuoc bai tap Khac.
@@ -107,6 +107,8 @@
 </template>
 
 <script>
+import { DEFAULT_QUIZ_NAMES, sortQuizNames } from '../utils/quizOrder.js';
+
 export default {
   name: 'QuestionModal',
   props: {
@@ -148,6 +150,10 @@ export default {
   computed: {
     isEditMode() {
       return !!(this.question && this.question.id);
+    },
+    // Gợi ý dạng bài: các dạng mặc định và các dạng đã có của môn, theo thứ tự mặc định
+    quizNameOptions() {
+      return sortQuizNames(Array.from(new Set([...DEFAULT_QUIZ_NAMES, ...this.quizNames])));
     }
   },
   watch: {

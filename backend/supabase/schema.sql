@@ -89,6 +89,24 @@ create index if not exists questions_content_search_trgm_idx
   on public.questions using gin (public.normalize_question_search_text(content) gin_trgm_ops);
 create index if not exists questions_answer_search_trgm_idx
   on public.questions using gin (public.normalize_question_search_text(answer) gin_trgm_ops);
+-- Thứ tự dạng bài: Luyện tập trắc nghiệm 1-4 (101-104), Bài tập giữa kỳ số 1-2 (201-202),
+-- Luyện tập trước thi (300), dạng khác (900). Giữ giống backend/utils/quizOrder.js.
+create or replace function public.quiz_name_rank(value text)
+returns integer
+language sql
+immutable
+parallel safe
+set search_path = public, extensions
+as $$
+  select case
+    when name ~ 'trac nghiem' then 100 + coalesce(substring(name from '[0-9]{1,2}')::integer, 0)
+    when name ~ 'giua k[yi]' then 200 + coalesce(substring(name from '[0-9]{1,2}')::integer, 0)
+    when name ~ 'truoc (khi )?thi' then 300
+    else 900
+  end
+  from (select public.normalize_question_search_text(value) as name) as normalized;
+$$;
+
 create or replace function public.search_questions_v2(
   p_subject_id text default null,
   p_quiz_name text default null,
@@ -109,8 +127,9 @@ as $$
       or public.normalize_question_search_text(question.answer)
         like '%' || public.normalize_question_search_text(p_search) || '%'
     )
-  -- Thêm id để thứ tự ổn định khi backend đọc theo trang (range)
-  order by question."createdAt" desc, question.id desc;
+  -- Theo dạng bài, rồi thứ tự câu trong bài; thêm id để thứ tự ổn định khi backend đọc theo trang (range)
+  order by public.quiz_name_rank(question."quizName"), question."quizName",
+    question."sourceSlot" asc nulls last, question."createdAt" asc, question.id asc;
 $$;
 
 create or replace function public.get_subjects_with_question_counts()

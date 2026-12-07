@@ -62,6 +62,7 @@
                 <div><strong>{{ jsonImportPreview.importableCount }}</strong><span>Hợp lệ</span></div>
                 <div><strong>{{ jsonImportPreview.missingRequiredCount }}</strong><span>Thiếu nội dung/đáp án</span></div>
                 <div><strong>{{ jsonImportPreview.duplicateCount }}</strong><span>Bị trùng</span></div>
+                <div v-if="jsonImportPreview.quizUpdatedCount"><strong>{{ jsonImportPreview.quizUpdatedCount }}</strong><span>Chuyển sang dạng bài cấp thấp hơn</span></div>
               </div>
 
               <div v-if="jsonImportPreview.skipped?.length" class="import-preview-skipped">
@@ -227,7 +228,7 @@ export default {
       jsonImportText: '',
       jsonImportPreview: null,
       extensionInfo: {
-        version: '1.0.28',
+        version: '1.0.29',
         downloadUrl: '/downloads/support_lms_extension.zip',
       },
       editingQuestion: null
@@ -614,12 +615,14 @@ export default {
         if (response.success) {
           const importedCount = response.data?.importedCount || 0;
           const skippedCount = response.data?.skippedCount || 0;
+          const quizUpdatedCount = response.data?.quizUpdatedCount || 0;
           await Promise.all([
             this.loadQuestionStats(),
             this.loadQuestions()
           ]);
           const skippedMessage = skippedCount ? `, bỏ qua ${skippedCount} câu không hợp lệ` : '';
-          toast(`Import thành công ${importedCount} câu hỏi${skippedMessage}.`, 'success');
+          const quizUpdatedMessage = quizUpdatedCount ? `, chuyển ${quizUpdatedCount} câu đã có sang dạng bài cấp thấp hơn` : '';
+          toast(`Import thành công ${importedCount} câu hỏi${quizUpdatedMessage}${skippedMessage}.`, 'success');
           this.closeJsonImportModal();
         }
       } catch (error) {

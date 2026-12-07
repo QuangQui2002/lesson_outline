@@ -24,6 +24,7 @@ import {
 } from '../services/questionAudioService.js';
 import { similarityRatio, similarityUpperBound } from '../utils/textSimilarity.js';
 import { exceedsQuestionTextLimit, MAX_QUESTION_TEXT_CHARS } from '../utils/httpError.js';
+import { getQuizNameRank } from '../utils/quizOrder.js';
 
 const TEXT_TOO_LONG_MESSAGE = `Nội dung câu hỏi hoặc đáp án quá dài (tối đa ${MAX_QUESTION_TEXT_CHARS} ký tự, không tính ảnh).`;
 
@@ -467,7 +468,10 @@ async function buildImportAnalysis(sourceQuestions, existingQuestions, subjectId
   const importableQuestions = [];
   const skipped = [];
   const results = [];
+  // Câu đã có nhưng thuộc dạng bài cấp cao hơn: chuyển về dạng bài cấp thấp hơn (vd. Giữa kỳ -> Luyện tập 1)
+  const quizUpdates = new Map();
   const candidates = existingQuestions.map(prepareQuestionCandidate);
+  const existingIds = new Set(existingQuestions.map(question => question.id));
   const idSuffix = randomUUID().slice(0, 8);
 
   for (let index = 0; index < sourceQuestions.length; index += 1) {
@@ -520,6 +524,29 @@ async function buildImportAnalysis(sourceQuestions, existingQuestions, subjectId
         }
       }
     }
+    const existingCandidate = duplicateQuestion && existingIds.has(duplicateQuestion.id)
+      ? candidates.find(candidate => candidate.id === duplicateQuestion.id)
+      : null;
+    const shouldMoveQuiz = Boolean(existingCandidate)
+      && getQuizNameRank(normalized.quizName) < getQuizNameRank(existingCandidate.quizName);
+    if (shouldMoveQuiz) {
+      const previous = quizUpdates.get(existingCandidate.id);
+      const changes = { quizName: normalized.quizName, sourceSlot: sourceQuestion.slot || null };
+      if ((existingCandidate.sourceId === undefined || existingCandidate.sourceId === null) && sourceQuestion.id) {
+        changes.sourceId = sourceQuestion.id;
+      }
+      quizUpdates.set(existingCandidate.id, {
+        id: existingCandidate.id,
+        fromQuizName: previous?.fromQuizName ?? existingCandidate.quizName ?? DEFAULT_QUIZ_NAME,
+        toQuizName: normalized.quizName,
+        changes
+      });
+      // Các câu sau trong cùng lượt so với dạng bài mới
+      existingCandidate.quizName = normalized.quizName;
+      results.push({ index, slot: sourceQuestion.slot, status: 'quiz_updated', similarity: 1, mediaMatch: true, matchedId: existingCandidate.id, fromQuizName: quizUpdates.get(existingCandidate.id).fromQuizName, toQuizName: normalized.quizName });
+      continue;
+    }
+
     results.push({ index, slot: sourceQuestion.slot, status: duplicateQuestion ? 'duplicate' : 'importable', similarity: closest?.similarity ?? 0, mediaMatch: closest?.mediaMatch ?? null, matchedId: closest?.matchedId ?? null });
     if (duplicateQuestion) {
       skipped.push({
@@ -556,6 +583,8 @@ async function buildImportAnalysis(sourceQuestions, existingQuestions, subjectId
     skippedCount: skipped.length,
     missingRequiredCount: skipped.filter(item => item.type === 'missing_required').length,
     duplicateCount: skipped.filter(item => item.type === 'duplicate').length,
+    quizUpdatedCount: quizUpdates.size,
+    quizUpdates: Array.from(quizUpdates.values()),
     importableQuestions,
     results,
     skipped
@@ -607,6 +636,24 @@ async function syncImportedQuestionMedia(questions, importedImages, concurrency 
   }
 
   return { syncedQuestions, uploadedImagePaths, uploadedAudioPaths, imageWarnings, audioWarnings };
+}
+
+// Chuyển câu đã có sang dạng bài cấp thấp hơn. Lỗi từng câu không làm hỏng cả lượt import.
+async function applyQuizUpdates(quizUpdates = [], concurrency = 5) {
+  const updated = [];
+  for (let index = 0; index < quizUpdates.length; index += concurrency) {
+    const batch = quizUpdates.slice(index, index + concurrency);
+    const results = await Promise.allSettled(batch.map(update => updateQuestionById(update.id, update.changes)));
+    results.forEach((result, resultIndex) => {
+      const { changes, ...update } = batch[resultIndex];
+      if (result.status === 'fulfilled' && result.value) {
+        updated.push(update);
+      } else {
+        console.error('[import] Không chuyển được dạng bài của câu', update.id, result.reason?.message || 'không tìm thấy câu');
+      }
+    });
+  }
+  return updated;
 }
 
 async function validateImportRequest(req) {
@@ -921,6 +968,8 @@ export async function previewImportQuestions(req, res, next) {
         skippedCount: analysis.skippedCount,
         missingRequiredCount: analysis.missingRequiredCount,
         duplicateCount: analysis.duplicateCount,
+        quizUpdatedCount: analysis.quizUpdatedCount,
+        quizUpdates: analysis.quizUpdates.map(({ changes, ...item }) => item),
         skipped: analysis.skipped,
         results: analysis.results,
         previewQuestions: analysis.importableQuestions.slice(0, 5)
@@ -948,7 +997,7 @@ export async function importQuestions(req, res, next) {
     }));
     const skipped = analysis.skipped;
 
-    if (importedQuestions.length === 0) {
+    if (importedQuestions.length === 0 && analysis.quizUpdates.length === 0) {
       return res.status(400).json({
         success: false,
         message: skipped.some(item => item.type === 'duplicate') ? 'Các câu hỏi trong file đã có trong hệ thống.' : 'Không có câu hỏi hợp lệ để import.',
@@ -963,27 +1012,43 @@ export async function importQuestions(req, res, next) {
       uploadedAudioPaths,
       imageWarnings,
       audioWarnings
-    } = await syncImportedQuestionMedia(
-      importedQuestions,
-      validation.importedImages
-    );
+    } = importedQuestions.length > 0
+      ? await syncImportedQuestionMedia(importedQuestions, validation.importedImages)
+      : { syncedQuestions: [], uploadedImagePaths: [], uploadedAudioPaths: [], imageWarnings: [], audioWarnings: [] };
 
-    try {
-      await appendQuestions(syncedQuestions);
-    } catch (error) {
-      await Promise.all([
-        deleteManagedImages(uploadedImagePaths),
-        deleteManagedAudio(uploadedAudioPaths)
-      ]);
-      throw error;
+    if (syncedQuestions.length > 0) {
+      try {
+        await appendQuestions(syncedQuestions);
+      } catch (error) {
+        await Promise.all([
+          deleteManagedImages(uploadedImagePaths),
+          deleteManagedAudio(uploadedAudioPaths)
+        ]);
+        throw error;
+      }
     }
+
+    const quizUpdated = await applyQuizUpdates(analysis.quizUpdates);
+    const quizUpdatedIds = new Set(quizUpdated.map(item => item.id));
+    const results = analysis.results.map(item => {
+      if (item.status === 'importable') return { ...item, status: 'imported' };
+      // Không cập nhật được dạng bài: báo như câu trùng bình thường
+      if (item.status === 'quiz_updated' && !quizUpdatedIds.has(item.matchedId)) return { ...item, status: 'duplicate' };
+      return item;
+    });
+    const messageParts = [];
+    if (importedQuestions.length > 0) messageParts.push(`Đã import ${importedQuestions.length} câu hỏi thành công.`);
+    if (quizUpdated.length > 0) messageParts.push(`Đã chuyển ${quizUpdated.length} câu đã có sang dạng bài cấp thấp hơn.`);
+    if (messageParts.length === 0) messageParts.push('Các câu hỏi trong file đã có trong hệ thống.');
 
     res.status(201).json({
       success: true,
-      message: `Đã import ${importedQuestions.length} câu hỏi thành công.`,
+      message: messageParts.join(' '),
       data: {
         importedCount: importedQuestions.length,
-        results: analysis.results.map(item => ({ ...item, status: item.status === 'importable' ? 'imported' : item.status })),
+        quizUpdatedCount: quizUpdated.length,
+        quizUpdates: quizUpdated,
+        results,
         skippedCount: skipped.length,
         skipped,
         questions: syncedQuestions,

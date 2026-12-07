@@ -3,6 +3,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { createClient } from '@supabase/supabase-js';
 import { httpError } from '../utils/httpError.js';
+import { compareQuizNames, sortQuizNames } from '../utils/quizOrder.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -105,6 +106,24 @@ function normalizeQuizName(quizName = '') {
 
 function normalizeQuestion(question) {
   return { ...question, quizName: normalizeQuizName(question.quizName) };
+}
+
+// Thứ tự hiển thị mặc định: theo dạng bài (trắc nghiệm 1-4, giữa kỳ 1-2, trước thi, khác),
+// trong cùng dạng bài theo thứ tự câu trong bài (sourceSlot), rồi thời gian thêm.
+// Giữ giống ORDER BY của public.search_questions_v2 trong supabase/schema.sql.
+function compareQuestionsByQuizOrder(first, second) {
+  const quizCompare = compareQuizNames(normalizeQuizName(first.quizName), normalizeQuizName(second.quizName));
+  if (quizCompare !== 0) return quizCompare;
+  const firstSlot = Number(first.sourceSlot) || Infinity;
+  const secondSlot = Number(second.sourceSlot) || Infinity;
+  if (firstSlot !== secondSlot) return firstSlot < secondSlot ? -1 : 1;
+  const timeCompare = new Date(first.createdAt || 0) - new Date(second.createdAt || 0);
+  if (timeCompare) return timeCompare;
+  return String(first.id || '').localeCompare(String(second.id || ''));
+}
+
+function sortQuestionsByQuizOrder(questions) {
+  return questions.sort(compareQuestionsByQuizOrder);
 }
 
 export function normalizeQuestionSearchText(value = '') {
@@ -282,7 +301,7 @@ export async function listQuestions({ subjectId = '', quizName = '', search = ''
       .filter(question => !subjectId || question.subjectId === subjectId)
       .filter(question => !quizName || normalizeQuizName(question.quizName) === normalizeQuizName(quizName))
       .filter(question => questionMatchesSearch(question, search))
-      .sort((first, second) => new Date(second.createdAt) - new Date(first.createdAt));
+      .sort(compareQuestionsByQuizOrder);
 
     if (!pageLimit) return questions;
     return {
@@ -313,8 +332,7 @@ export async function listQuestions({ subjectId = '', quizName = '', search = ''
 
   if (search.trim()) {
     const rows = (await fetchAllRows(createTableQuery, 'Loi doc questions de tim kiem tu Supabase')).map(normalizeQuestion);
-    const matchedRows = rows
-      .filter(question => questionMatchesSearch(question, search));
+    const matchedRows = sortQuestionsByQuizOrder(rows.filter(question => questionMatchesSearch(question, search)));
     if (!pageLimit) return matchedRows;
     return {
       items: matchedRows.slice(pageOffset, pageOffset + pageLimit),
@@ -323,7 +341,7 @@ export async function listQuestions({ subjectId = '', quizName = '', search = ''
   }
 
   if (!pageLimit) {
-    return (await fetchAllRows(createTableQuery, 'Loi doc questions tu Supabase')).map(normalizeQuestion);
+    return sortQuestionsByQuizOrder((await fetchAllRows(createTableQuery, 'Loi doc questions tu Supabase')).map(normalizeQuestion));
   }
   let query = supabase.from('questions').select(QUESTION_COLUMNS, { count: 'exact' });
   if (subjectId) query = query.eq('subjectId', subjectId);
@@ -419,6 +437,17 @@ export async function removeQuestion(id) {
   return Boolean(deleted);
 }
 
+function sortStatsQuizNames(stats) {
+  const quizNamesBySubject = stats?.quizNamesBySubject || {};
+  return {
+    ...stats,
+    quizNamesBySubject: Object.fromEntries(Object.entries(quizNamesBySubject).map(([subjectId, names]) => [
+      subjectId,
+      sortQuizNames(Array.isArray(names) ? names : [])
+    ]))
+  };
+}
+
 function buildQuestionStats(questions) {
   const countsBySubject = {};
   const quizSets = {};
@@ -432,7 +461,7 @@ function buildQuestionStats(questions) {
     countsBySubject,
     quizNamesBySubject: Object.fromEntries(Object.entries(quizSets).map(([subjectId, names]) => [
       subjectId,
-      Array.from(names).sort((first, second) => first.localeCompare(second, 'vi'))
+      sortQuizNames(Array.from(names))
     ]))
   };
 }
@@ -442,7 +471,7 @@ export async function getQuestionStatsData() {
   if (cached) return cached;
   if (isSupabaseEnabled()) {
     const rpcResult = await supabase.rpc('get_question_stats');
-    if (!rpcResult.error && rpcResult.data) return setCached('question-stats', rpcResult.data);
+    if (!rpcResult.error && rpcResult.data) return setCached('question-stats', sortStatsQuizNames(rpcResult.data));
     const rows = await fetchAllRows(
       () => supabase.from('questions').select('subjectId,quizName').order('id'),
       'Loi thong ke questions tu Supabase'

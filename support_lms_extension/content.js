@@ -291,11 +291,12 @@ function showImportNotification(result = {}, questionCount = 0) {
   const duplicates = skipped.filter(item => item.type === 'duplicate');
   const otherSkipped = skipped.filter(item => item.type !== 'duplicate');
   const importedCount = Number(result.importedCount) || 0;
+  const quizUpdatedCount = Number(result.quizUpdatedCount) || 0;
   const imageWarningCount = result.imageWarnings?.length || 0;
   const audioWarningCount = result.audioWarnings?.length || 0;
   const type = imageWarningCount > 0 || audioWarningCount > 0
     ? 'warning'
-    : importedCount > 0
+    : importedCount > 0 || quizUpdatedCount > 0
       ? 'success'
       : duplicates.length > 0
         ? 'warning'
@@ -314,6 +315,7 @@ function showImportNotification(result = {}, questionCount = 0) {
   const questionResults = Array.isArray(result.results) ? result.results : [];
   const resultItems = questionResults.map(item => {
     const status = item.status === 'imported' ? 'Đã import'
+      : item.status === 'quiz_updated' ? 'Đã có, chuyển từ "' + (item.fromQuizName || 'Khác') + '" sang "' + (item.toQuizName || '') + '"'
       : item.status === 'duplicate' ? 'Bỏ qua: trùng 100%'
         : item.status === 'missing_required' ? 'Bỏ qua: thiếu dữ liệu'
           : item.status === 'too_large' ? 'Bỏ qua: nội dung quá dài' : 'Chưa import';
@@ -332,6 +334,7 @@ function showImportNotification(result = {}, questionCount = 0) {
   notification.innerHTML = '<div class="lms-import-notification__header"><strong>Kết quả import câu hỏi</strong><button type="button" aria-label="Đóng">&times;</button></div>'
     + '<div class="lms-import-notification__body">'
     + '<p>Đã import <strong>' + importedCount + '/' + questionCount + '</strong> câu hỏi.</p>'
+    + (quizUpdatedCount > 0 ? '<p>Đã chuyển <strong>' + quizUpdatedCount + '</strong> câu đã có sang dạng bài này (cấp thấp hơn).</p>' : '')
     + (duplicates.length > 0
       ? '<p>Phát hiện <strong>' + duplicates.length + '</strong> câu trùng:</p>' + (questionResults.length ? '' : '<ul>' + duplicateItems + remainingDuplicates + '</ul>')
       : '<p>Không phát hiện câu hỏi trùng.</p>')
@@ -717,8 +720,9 @@ async function performAttemptReviewImport() {
     const imageWarningText = imageWarningCount > 0 ? ' C\u00f3 ' + imageWarningCount + ' \u1ea3nh ch\u01b0a l\u01b0u \u0111\u01b0\u1ee3c.' : '';
     const audioWarningText = audioWarningCount > 0 ? ' C\u00f3 ' + audioWarningCount + ' \u00e2m thanh ch\u01b0a l\u01b0u \u0111\u01b0\u1ee3c.' : '';
     const duplicateCount = (result.skipped || []).filter(item => item.type === 'duplicate').length;
+    const quizUpdatedText = result.quizUpdatedCount > 0 ? ' Chuy\u1ec3n d\u1ea1ng b\u00e0i ' + result.quizUpdatedCount + ' c\u00e2u.' : '';
     const hasMediaWarning = imageWarningCount > 0 || audioWarningCount > 0;
-    setStatus('\u0110\u00e3 import ' + (result.importedCount || 0) + '/' + questionCount + ' c\u00e2u h\u1ecfi. Tr\u00f9ng ' + duplicateCount + '.' + imageWarningText + audioWarningText, hasMediaWarning ? 'error' : 'success');
+    setStatus('\u0110\u00e3 import ' + (result.importedCount || 0) + '/' + questionCount + ' c\u00e2u h\u1ecfi. Tr\u00f9ng ' + duplicateCount + '.' + quizUpdatedText + imageWarningText + audioWarningText, hasMediaWarning ? 'error' : 'success');
     showImportNotification(result, questionCount);
   } catch (error) {
     setStatus('L\u1ed7i: ' + error.message, 'error');

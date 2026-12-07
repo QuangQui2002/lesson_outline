@@ -1,4 +1,6 @@
 
+import { compareQuizNames } from '../utils/quizOrder.js';
+
 function extractImageSources(html = '') {
   const rawHtml = String(html || '');
   const sources = [];
@@ -103,8 +105,12 @@ function sortQuestions(questions, subjectNames) {
   return [...questions].sort((first, second) => {
     const subjectCompare = (subjectNames[first.subjectId] || '').localeCompare(subjectNames[second.subjectId] || '', 'vi');
     if (subjectCompare !== 0) return subjectCompare;
-    const quizCompare = String(first.quizName || 'Khác').localeCompare(String(second.quizName || 'Khác'), 'vi');
+    // Thứ tự dạng bài mặc định: trắc nghiệm 1-4, giữa kỳ 1-2, trước thi, khác; trong dạng bài theo thứ tự câu
+    const quizCompare = compareQuizNames(first.quizName || 'Khác', second.quizName || 'Khác');
     if (quizCompare !== 0) return quizCompare;
+    const firstSlot = Number(first.sourceSlot) || Infinity;
+    const secondSlot = Number(second.sourceSlot) || Infinity;
+    if (firstSlot !== secondSlot) return firstSlot < secondSlot ? -1 : 1;
     return new Date(first.createdAt || 0) - new Date(second.createdAt || 0);
   });
 }
