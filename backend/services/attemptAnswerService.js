@@ -1,6 +1,8 @@
 ﻿import { getSubjectByName, readAllQuestionsCached } from './dbService.js';
 import { similarityRatio, similarityUpperBound } from '../utils/textSimilarity.js';
 import { exceedsQuestionTextLimit, httpError, MAX_QUESTION_TEXT_CHARS } from '../utils/httpError.js';
+import { safeFetchBuffer } from '../utils/safeFetch.js';
+import { createHash } from 'node:crypto';
 
 const MAX_SOLVE_QUESTIONS = Math.max(1, Number(process.env.MAX_SOLVE_QUESTIONS || 300));
 // Đề bài sau chuẩn hóa ngắn hơn ngưỡng này bị coi là chung chung, cần đối chiếu thêm lựa chọn
@@ -541,7 +543,7 @@ async function findStoredAnswers(questions = [], scope = { type: 'all' }) {
   return { matchedAnswers, unansweredQuestions };
 }
 
-function createUnavailableAudioAnswer(question = {}) {
+function createUnavailableAudioAnswer(question = {}, reason = '') {
   return {
     slot: question.slot,
     questionId: question.id,
@@ -552,7 +554,133 @@ function createUnavailableAudioAnswer(question = {}) {
     answerId: null,
     answerText: 'Chưa có thông tin trong Lesson Outline.',
     confidence: null,
-    explanation: ''
+    explanation: reason
+  };
+}
+
+// ---------------- Câu nghe: cho AI nghe audio ----------------
+// Câu nghe chưa có trong ngân hàng: tải file audio trong đề, gửi kèm cho Gemini để nó chép lại lời
+// bài nghe (transcript) và trả lời. Mỗi câu nghe là một lần gọi (một request chỉ chứa được ~20 MB).
+const AUDIO_AI_ENABLED = String(process.env.AUDIO_AI_ENABLED || 'true').trim().toLowerCase() !== 'false';
+// Dữ liệu base64 to hơn ~33%, nên tổng audio thô của một câu giữ dưới ~14 MB
+const AUDIO_AI_MAX_BYTES = Math.max(1024 * 1024, readNonNegativeIntEnv('AUDIO_AI_MAX_BYTES', 14 * 1024 * 1024));
+const AUDIO_AI_CONCURRENCY = Math.max(1, readNonNegativeIntEnv('AUDIO_AI_CONCURRENCY', 2));
+const AUDIO_AI_MAX_OUTPUT_TOKENS = Math.max(1024, readNonNegativeIntEnv('AUDIO_AI_MAX_OUTPUT_TOKENS', 8192));
+// Kết quả nghe audio được nhớ tạm để bấm lại không tốn thêm quota
+const AUDIO_ANSWER_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const AUDIO_ANSWER_CACHE_MAX = 200;
+const audioAnswerCache = new Map();
+
+const AUDIO_MIME_BY_EXTENSION = { mp3: 'audio/mpeg', m4a: 'audio/mp4', aac: 'audio/aac', ogg: 'audio/ogg', oga: 'audio/ogg', wav: 'audio/wav', webm: 'audio/webm' };
+
+function getAudioMimeType(contentType = '', url = '') {
+  if (contentType.startsWith('audio/')) return contentType;
+  let extension = '';
+  try {
+    extension = new URL(url).pathname.split('.').pop().toLowerCase();
+  } catch (error) {
+    extension = '';
+  }
+  return AUDIO_MIME_BY_EXTENSION[extension] || 'audio/mpeg';
+}
+
+async function downloadQuestionAudio(question) {
+  const files = [];
+  let totalBytes = 0;
+  for (const url of question.audioKeys) {
+    if (!/^https:\/\//i.test(url)) throw new Error('link audio không phải HTTPS');
+    const remainingBytes = AUDIO_AI_MAX_BYTES - totalBytes;
+    if (remainingBytes <= 0) throw new Error(`tổng audio vượt ${Math.round(AUDIO_AI_MAX_BYTES / 1024 / 1024)} MB`);
+    const { data, contentType } = await safeFetchBuffer(url, {
+      maxBytes: remainingBytes,
+      timeoutMs: 30000,
+      userAgent: 'lesson-outline-audio-ai/1.0',
+      isAllowedContentType: type => !type || type.startsWith('audio/') || type === 'application/octet-stream' || type === 'video/mp4' || type === 'video/webm'
+    });
+    totalBytes += data.length;
+    files.push({ inline_data: { mime_type: getAudioMimeType(contentType, url), data: data.toString('base64') } });
+  }
+  return files;
+}
+
+function buildAudioPrompt(question, fileCount) {
+  return `Ban la tro ly hoc tap. Day la cau NGHE: hay nghe ${fileCount} file am thanh dinh kem ` +
+    `(dung thu tu xuat hien trong de, vd. Intro roi Content) roi tra loi.\n` +
+    `Chi tra ve JSON hop le, khong markdown, khong chu ngoai JSON.\n` +
+    `Cau truc bat buoc: {"transcript":"chep lai day du loi trong bai nghe, giu nguyen ngon ngu goc",` +
+    `"answers":[{"slot":1,"questionId":123,"answerLabel":"A","answerText":"noi dung dap an","confidence":0.8,` +
+    `"explanation":"trich nguyen van cau trong bai nghe lam bang chung, kem giai thich ngan bang tieng Viet"}]}\n` +
+    `Giu nguyen slot va questionId nhu de bai.\n` +
+    `Voi cau thong thuong: tra answerLabel va answerText cua mot dap an dung.\n` +
+    `Voi cau nhieu phan/cau ghep/keo tha: de answerLabel rong; answerText liet ke dap an tung muc theo thu tu, ` +
+    `dang "1. <lua chon chep nguyen van>\\n2. ..."; explanation trich bang chung cho tung muc.\n` +
+    `Neu khong nghe ro, van chon dap an hop ly nhat va ha confidence.\n\n${buildQuestionPrompt(question)}`;
+}
+
+function getAudioCacheKey(question) {
+  return createHash('sha256')
+    .update(JSON.stringify([question.audioKeys, question.questiontext, question.answers.map(answer => answer.text), question.parts || []]))
+    .digest('hex');
+}
+
+function readAudioAnswerCache(key) {
+  const entry = audioAnswerCache.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    audioAnswerCache.delete(key);
+    return null;
+  }
+  return entry.value;
+}
+
+function writeAudioAnswerCache(key, value) {
+  if (audioAnswerCache.size >= AUDIO_ANSWER_CACHE_MAX) audioAnswerCache.delete(audioAnswerCache.keys().next().value);
+  audioAnswerCache.set(key, { value, expiresAt: Date.now() + AUDIO_ANSWER_CACHE_TTL_MS });
+}
+
+/**
+ * Trả lời một câu nghe bằng cách cho Gemini nghe audio. Trả về { answers, provider } hoặc { error }.
+ */
+async function solveAudioQuestion(question, deadline) {
+  const cacheKey = getAudioCacheKey(question);
+  const cached = readAudioAnswerCache(cacheKey);
+  if (cached) return cached;
+
+  let mediaParts;
+  try {
+    mediaParts = await downloadQuestionAudio(question);
+  } catch (error) {
+    return { error: `Không tải được audio của câu ${question.slot}: ${error.message}` };
+  }
+
+  const result = await askGemini(buildAudioPrompt(question, mediaParts.length), deadline, {
+    mediaParts,
+    maxOutputTokens: AUDIO_AI_MAX_OUTPUT_TOKENS
+  });
+  const rawAnswers = Array.isArray(result.parsed?.answers) ? result.parsed.answers : [];
+  if (rawAnswers.length === 0) {
+    return { error: `AI không nghe được câu ${question.slot}. ${result.errors.join(' | ')}`.trim() };
+  }
+  const transcript = String(result.parsed.transcript || '').trim().slice(0, 20000);
+  const value = {
+    provider: result.provider,
+    answers: normalizeAiAnswers(rawAnswers.slice(0, 1), [question]).map(answer => ({ ...answer, fromAudio: true, transcript }))
+  };
+  writeAudioAnswerCache(cacheKey, value);
+  return value;
+}
+
+async function solveAudioQuestions(questions = []) {
+  const deadline = Date.now() + GEMINI_TOTAL_TIMEOUT_MS;
+  const results = await runWithConcurrency(questions, AUDIO_AI_CONCURRENCY, async question => ({
+    question,
+    ...(await solveAudioQuestion(question, deadline))
+  }));
+  return {
+    answers: results.flatMap(result => result.answers || []),
+    unavailable: results.filter(result => result.error).map(result => createUnavailableAudioAnswer(result.question, result.error)),
+    errors: results.filter(result => result.error).map(result => result.error),
+    provider: results.find(result => result.provider)?.provider || null
   };
 }
 
@@ -771,7 +899,7 @@ async function askWithModels({ name, apiKey, models, unavailableModels, loadMore
   return failed();
 }
 
-async function askGemini(prompt, deadline) {
+async function askGemini(prompt, deadline, callOptions = {}) {
   const apiKey = getGeminiApiKey();
   return askWithModels({
     name: 'Gemini',
@@ -781,7 +909,7 @@ async function askGemini(prompt, deadline) {
     loadMoreModels: GEMINI_MAX_FALLBACK_MODELS > 0
       ? async () => rankFallbackModels(await listGeminiModels(apiKey)).slice(0, GEMINI_MAX_FALLBACK_MODELS)
       : null,
-    call: callAiProvider,
+    call: (provider, text, maxTimeoutMs) => callAiProvider(provider, text, maxTimeoutMs, callOptions),
     retries: GEMINI_RETRIES,
     deadline,
     prompt
@@ -877,7 +1005,10 @@ function getThinkingConfig(model = '') {
   return { thinkingLevel: GEMINI_THINKING_LEVEL };
 }
 
-async function callGemini(provider, prompt, maxTimeoutMs = Infinity) {
+// options.mediaParts: phần dữ liệu gửi kèm trước câu hỏi (vd. file audio dạng inline_data)
+async function callGemini(provider, prompt, maxTimeoutMs = Infinity, options = {}) {
+  const mediaParts = Array.isArray(options.mediaParts) ? options.mediaParts : [];
+  const maxOutputTokens = options.maxOutputTokens || getGeminiMaxOutputTokens();
   const startedAt = Date.now();
   const timeoutMs = Math.max(1000, Math.min(getGeminiTimeoutMs(), maxTimeoutMs));
 
@@ -893,11 +1024,11 @@ async function callGemini(provider, prompt, maxTimeoutMs = Infinity) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-goog-api-key': provider.apiKey },
         body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
+          contents: [{ parts: [...mediaParts, { text: prompt }] }],
           generationConfig: {
             temperature: 0.2,
             responseMimeType: 'application/json',
-            maxOutputTokens: getGeminiMaxOutputTokens(),
+            maxOutputTokens,
             ...(thinkingConfig ? { thinkingConfig } : {})
           }
         }),
@@ -932,8 +1063,8 @@ async function callGemini(provider, prompt, maxTimeoutMs = Infinity) {
   }
 }
 
-async function callAiProvider(provider, prompt, maxTimeoutMs) {
-  return callGemini(provider, prompt, maxTimeoutMs);
+async function callAiProvider(provider, prompt, maxTimeoutMs, options) {
+  return callGemini(provider, prompt, maxTimeoutMs, options);
 }
 
 export async function solveAttemptQuestions(payload = {}) {
@@ -956,12 +1087,33 @@ export async function solveAttemptQuestions(payload = {}) {
 
   const subjectScope = await resolveSubjectScope(payload);
   const { matchedAnswers, unansweredQuestions } = await findStoredAnswers(questions, subjectScope);
-  const unavailableAnswers = unansweredQuestions
-    .filter(question => question.audioKeys.length > 0)
-    .map(createUnavailableAudioAnswer);
+  const audioQuestions = unansweredQuestions.filter(question => question.audioKeys.length > 0);
   const aiQuestions = unansweredQuestions.filter(question => question.audioKeys.length === 0);
+  const unavailableAnswers = [];
   let aiAnswers = [];
   let usedProvider = null;
+  const audioErrors = [];
+
+  // Câu nghe chưa có trong ngân hàng: cho AI nghe audio (chạy song song với các câu chữ bên dưới)
+  const audioPromise = audioQuestions.length === 0
+    ? Promise.resolve(null)
+    : !AUDIO_AI_ENABLED || !hasAnyAiProvider()
+      ? Promise.resolve({ answers: [], unavailable: audioQuestions.map(question => createUnavailableAudioAnswer(question)), errors: [], provider: null })
+      // Bắt lỗi ngay: promise này chỉ được await sau phần câu chữ, lỗi chưa bắt có thể làm sập tiến trình Node
+      : solveAudioQuestions(audioQuestions).catch(error => ({
+        answers: [],
+        unavailable: audioQuestions.map(question => createUnavailableAudioAnswer(question, error.message)),
+        errors: [error.message],
+        provider: null
+      }));
+  const applyAudioOutcome = async () => {
+    const outcome = await audioPromise;
+    if (!outcome) return;
+    aiAnswers.push(...outcome.answers);
+    unavailableAnswers.push(...outcome.unavailable);
+    audioErrors.push(...outcome.errors);
+    usedProvider = usedProvider || outcome.provider;
+  };
   const buildResult = (extra = {}) => ({
     totalQuestions: questions.length,
     databaseCount: matchedAnswers.length,
@@ -973,14 +1125,17 @@ export async function solveAttemptQuestions(payload = {}) {
     answers: [...matchedAnswers, ...unavailableAnswers, ...aiAnswers].sort((a, b) => Number(a.slot) - Number(b.slot)),
     ...extra
   });
-  const hasOtherAnswers = matchedAnswers.length > 0 || unavailableAnswers.length > 0;
+  const hasAnyAnswer = () => matchedAnswers.length + unavailableAnswers.length + aiAnswers.length > 0;
 
+  if (aiQuestions.length > 0 && !hasAnyAiProvider()) {
+    await applyAudioOutcome();
+    if (hasAnyAnswer()) return buildResult();
+    throw httpError(503, 'Backend chưa cấu hình GEMINI_API_KEY. Hãy thêm Gemini API key vào biến môi trường.');
+  }
+
+  let failedCount = 0;
+  let textErrors = [];
   if (aiQuestions.length > 0) {
-    if (!hasAnyAiProvider()) {
-      if (hasOtherAnswers) return buildResult();
-      throw httpError(503, 'Backend chưa cấu hình GEMINI_API_KEY. Hãy thêm Gemini API key vào biến môi trường.');
-    }
-
     // Gọi song song theo từng nhóm nhỏ: prompt ngắn thì AI trả lời nhanh hơn nhiều,
     // và một nhóm chậm/lỗi không làm mất đáp án của các nhóm khác
     const batchResults = await runWithConcurrency(
@@ -989,23 +1144,27 @@ export async function solveAttemptQuestions(payload = {}) {
       async batch => ({ batch, ...(await askAi(buildPrompt(batch))) })
     );
     const failedBatches = batchResults.filter(result => !result.parsed);
-    const failedCount = failedBatches.reduce((total, result) => total + result.batch.length, 0);
-    const errors = [...new Set(failedBatches.flatMap(result => result.errors))];
+    failedCount = failedBatches.reduce((total, result) => total + result.batch.length, 0);
+    textErrors = [...new Set(failedBatches.flatMap(result => result.errors))];
     for (const result of batchResults) {
       if (!result.parsed) continue;
       usedProvider = usedProvider || result.provider;
       aiAnswers.push(...normalizeAiAnswers(Array.isArray(result.parsed.answers) ? result.parsed.answers : [], result.batch));
     }
-
-    if (failedCount === aiQuestions.length && !hasOtherAnswers) {
-      throw httpError(502, `Tất cả model AI đều lỗi. ${errors.join(' | ')}`);
-    }
-    if (failedCount > 0) {
-      return buildResult({ aiError: `AI lỗi với ${failedCount}/${aiQuestions.length} câu chưa có trong hệ thống. ${errors.join(' | ')}` });
-    }
   }
 
-  return buildResult();
+  await applyAudioOutcome();
+  if (failedCount > 0 && !hasAnyAnswer()) {
+    throw httpError(502, `Tất cả model AI đều lỗi. ${textErrors.join(' | ')}`);
+  }
+  const warnings = [];
+  if (failedCount > 0) {
+    warnings.push(`AI lỗi với ${failedCount}/${aiQuestions.length} câu chưa có trong hệ thống. ${textErrors.join(' | ')}`);
+  }
+  if (audioErrors.length > 0) {
+    warnings.push(`Không nghe được ${audioErrors.length}/${audioQuestions.length} câu nghe. ${[...new Set(audioErrors)].join(' | ')}`);
+  }
+  return buildResult(warnings.length > 0 ? { aiError: warnings.join(' ') } : {});
 }
 
 // Câu nhiều phần (đoạn văn + nhiều mệnh đề/ô trống) tốn công trả lời hơn câu chọn một đáp án

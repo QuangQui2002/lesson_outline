@@ -541,16 +541,17 @@ function renderAiAnswerPanel(answers = [], meta = {}) {
         <div class="lms-ai-answer-item lms-ai-answer-item--unavailable">
           <strong>C\u00e2u ${escapeHtml(answer.slot)} <em>Chưa có thông tin</em></strong>
           ${questionHtml ? `<div class="lms-ai-question-text">${questionHtml}</div>` : ''}
-          <div class="lms-ai-answer-warning">Câu nghe: AI không nghe được audio nên chỉ lấy đáp án từ ngân hàng câu hỏi, và chưa tìm thấy câu này. Hãy import trang review của bài có câu này trước.</div>
+          <div class="lms-ai-answer-warning">${answer.explanation ? escapeHtml(answer.explanation) + '<br>' : ''}Câu nghe chưa có trong ngân hàng câu hỏi. Có thể import trang review của bài có câu này để lần sau lấy đáp án chính xác.</div>
         </div>`;
       }
       if (!isDatabaseAnswer) {
         return `
         <div class="lms-ai-answer-item">
-          <strong>C\u00e2u ${escapeHtml(answer.slot)}: ${escapeHtml(answer.answerLabel || '')} <em>AI</em></strong>
+          <strong>C\u00e2u ${escapeHtml(answer.slot)}: ${escapeHtml(answer.answerLabel || '')} <em>${answer.fromAudio ? 'AI nghe audio' : 'AI'}</em></strong>
           ${questionHtml ? `<div class="lms-ai-question-text">${questionHtml}</div>` : ''}
           <p>${escapeHtml(answer.answerText || 'Kh\u00f4ng c\u00f3 n\u1ed9i dung \u0111\u00e1p \u00e1n.').replace(/\n/g, '<br>')}</p>
           ${answer.explanation ? `<small>${escapeHtml(answer.explanation).replace(/\n/g, '<br>')}</small>` : ''}
+          ${answer.transcript ? `<details class="lms-ai-transcript"><summary>Lời bài nghe (AI chép lại)</summary><div>${escapeHtml(answer.transcript).replace(/\n/g, '<br>')}</div></details>` : ''}
         </div>`;
       }
 
