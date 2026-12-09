@@ -9,6 +9,7 @@ import subjectRoutes from './routes/subjectRoutes.js';
 import questionRoutes from './routes/questionRoutes.js';
 import ocrRoutes from './routes/ocrRoutes.js';
 import attemptAnswerRoutes from './routes/attemptAnswerRoutes.js';
+import publicRoutes, { publicCors } from './routes/publicRoutes.js';
 import { errorHandler } from './middleware/errorHandler.js';
 import { telegramApiNotifier } from './middleware/telegramApiNotifier.js';
 import { rateLimit } from './middleware/rateLimit.js';
@@ -120,12 +121,16 @@ function getBackupFilename() {
 app.set('trust proxy', parseTrustProxy(process.env.TRUST_PROXY));
 app.disable('x-powered-by');
 
-app.use(cors({
+const appCors = cors({
   // Để trống CORS_ORIGINS thì cho phép mọi origin (frontend deploy riêng, local dev)
   origin: CORS_ORIGINS.length > 0 ? CORS_ORIGINS : '*',
   methods: ['GET', 'POST', 'PUT', 'DELETE'],
   allowedHeaders: ['Content-Type']
-}));
+});
+// API công khai (/api/public: lấy câu hỏi, gửi câu hỏi review LMS) luôn mở cho mọi origin
+app.use((req, res, next) => (req.path === '/api/public' || req.path.startsWith('/api/public/')
+  ? publicCors(req, res, next)
+  : appCors(req, res, next)));
 
 app.use(express.json({ limit: process.env.JSON_BODY_LIMIT || '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: process.env.JSON_BODY_LIMIT || '10mb' }));
@@ -133,6 +138,7 @@ app.use(express.urlencoded({ extended: true, limit: process.env.JSON_BODY_LIMIT 
 app.use('/api', apiTimingMiddleware);
 app.use('/api', telegramApiNotifier);
 
+app.use('/api/public', publicRoutes);
 app.use('/api/subjects', subjectRoutes);
 app.use('/api/questions', questionRoutes);
 app.use('/api/ocr', ocrRoutes);

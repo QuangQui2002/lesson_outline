@@ -124,6 +124,7 @@ Khi nâng cấp từ bản cũ, chạy lại [backend/supabase/schema.sql](backe
 - API không có đăng nhập: ai biết URL đều thêm, sửa, xóa được câu hỏi và môn học. Hãy giữ kín URL và bật backup Telegram hằng ngày.
 - Các route extension dùng (`POST /api/subjects`, `/api/questions/import`, `/api/attempt-answers/solve`, `/api/ocr`) vẫn mở nhưng có giới hạn tần suất theo IP. Tăng/giảm bằng `RATE_LIMIT_MULTIPLIER`.
 - Danh sách đầy đủ biến môi trường nằm trong [backend/.env.example](backend/.env.example).
+- API công khai cho extension của người khác: `POST /api/public/import` gửi câu hỏi trang review LMS vào ngân hàng câu hỏi, còn các API `GET /api/public/...` để lấy câu hỏi ra. Mở CORS cho mọi origin, có giới hạn tần suất theo IP. Tài liệu: [PUBLIC_API.md](PUBLIC_API.md).
 
 ### Deploy frontend riêng
 

@@ -12,12 +12,12 @@ export const DEFAULT_QUIZ_NAMES = [
   'Luyện tập trước thi'
 ];
 
-export const OTHER_QUIZ_RANK = 900;
+const OTHER_QUIZ_RANK = 900;
 
 function normalizeQuizNameForRank(name = '') {
   return String(name || '')
     .normalize('NFD')
-    .replace(/[̀-ͯ]/g, '')
+    .replace(/[\u0300-\u036f]/g, '')
     .replace(/[đĐ]/g, 'd')
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, ' ')
